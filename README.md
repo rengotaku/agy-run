@@ -159,11 +159,13 @@ AGY_RUN_SANDBOX=0 agy-run -W ~/code/myrepo/main -d "調査してほしい内容.
 `/etc/resolv.conf` `/etc/hosts` `/etc/passwd` `/etc/group` `/etc/machine-id`（存在すれば）、`~/.local`
 （agy / agy-run 本体）、`~/.gemini/config/*` の **symlink 先の実体パス**（`skills.json` / `rules/` 等。
 dotfiles がどこにあっても `EvalSymlinks` で追従する）。cwd の親から上へたどって最初に見つかった
-通常ファイル `.worktrees.json` がある worktree の入れ物について、その `.worktrees.json`（台帳）と 使うのは git リポジトリの外側にある台帳だけで、方針の実体は `.md` に限る（リポジトリに仕込まれた台帳や symlink で、鍵などのファイルが見えるのを防ぐため）。
+通常ファイル `.worktrees.json` がある worktree の入れ物について、その `.worktrees.json`（台帳）と
 `.wt/ai-policy.md`（方針。symlink なら実体を解決し、入れ物側の `.wt/ai-policy.md` の位置に見せる。
 無ければ足さない）も読み取り専用で見せる。探索は `Home` に着いたらそこで止め（`Home` 自身は調べない）、
 `Home` の外では `/` に着いたら止まる。world-writable な共有ディレクトリ（`/tmp` 等）も調べずに止まる。
 `.wt` のほかのファイルや入れ物のほかの worktree は見せない。
+使うのは git リポジトリの外側にある台帳だけで、方針の実体は `.md` に限る。リポジトリに仕込まれた
+台帳や symlink で、鍵などのファイルが見えるのを防ぐため。
 
 読み書き: `~/.gemini`（認証・conversations・brain・slot ファイル）、D-Bus セッションソケット
 （`DBUS_SESSION_BUS_ADDRESS` から解決。agy の OAuth トークンは Secret Service 経由で保存されており、
