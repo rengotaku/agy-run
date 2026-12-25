@@ -107,7 +107,7 @@ stdout には常に 1 つの JSON オブジェクトが出力されます。
 | exit code | reason | 意味・発生条件 |
 | --- | --- | --- |
 | 0 | なし | 正常終了 |
-| 2 | `unknown_model`, `invalid_model_alias`, `models_file_error`, `unknown_model_alias`, `no_available_model` 等 | CLI 引数エラー / モデル名・エイリアス不正 |
+| 2 | `unknown_model`, `invalid_model_alias`, `models_file_error`, `unknown_model_alias`, `no_available_model`, `dbus_proxy_unavailable` 等 | CLI 引数エラー / モデル名・エイリアス不正 / D-Bus の中継を起動できない |
 | 4 | `lock_timeout` | スロットロック待ちタイムアウト（`-w` 秒以内に並列枠を獲得できず） |
 | 42 | `rate_limited` | レート制限（本文ゼロかつログに 429 等のシグネチャ） |
 | 43 | `artifact_missing` | 成果物生成失敗（成果物生成ツール呼出ありかつ artifacts ゼロ） |
@@ -153,6 +153,24 @@ AGY_RUN_SANDBOX=0 agy-run -W ~/code/myrepo/main -d "調査してほしい内容.
   `index.jsonl` にも `sandbox:false`・`net_log` 省略で正直に記録される。bubblewrap を入れると次回以降
   サンドボックス（隔離＋記録）が有効になる。
 
+### 書き込みと `-d`、D-Bus の絞り込み
+
+- **`-d` なし（既定）**: 作業フォルダと git worktree の `gitdir` / `commondir` は **読み取り専用**（`--ro-bind`）で見せる。
+  例外は作業フォルダ直下の実体 `.unit/local` ディレクトリだけで、そこだけ書き込み可（`--bind`）で上から重ねる
+  （cw が会話の記録を書く場所）。`.unit` や `.unit/local` が symlink のときは重ねない。`.unit` のほかの場所は
+  読み取り専用のまま。`AGY_RUN_SANDBOX_RW_BINDS` は今までどおり最後に重ねる。
+- **`-d` あり（`--dangerously-skip-permissions`）**: 作業フォルダと `gitdir` / `commondir` を今までどおり書き込み可
+  （`--bind`）で見せる。`agy` には `--dangerously-skip-permissions` を渡す。
+- **D-Bus**: 既定ではサンドボックス外で
+  `xdg-dbus-proxy <元のアドレス> <一時ディレクトリ>/bus --filter --talk=org.freedesktop.secrets`
+  を起動し、できた中継ソケットだけを bind して `DBUS_SESSION_BUS_ADDRESS` をそこへ向ける。元のセッション
+  ソケットは bind しないため、`systemd-run --user`（`org.freedesktop.systemd1`）経由で隔離環境の外へ出る経路は
+  塞がれる。一時ディレクトリは毎回 `0700` で新しく作り、ソケットができるまで最大 3 秒待つ。正常終了・時間切れ・
+  シグナルのどの終わり方でも中継プロセスと一時ディレクトリを片付ける。`xdg-dbus-proxy` が無い・起動できないときは
+  元のソケットを黙って渡さず、`reason: dbus_proxy_unavailable` で失敗する。
+  どうしても今までどおり元のソケットを渡すときだけ `AGY_RUN_SANDBOX_DBUS=full` を明示する（このときは
+  `warnings` に 1 件出す）。`AGY_RUN_SANDBOX_NO_DBUS=1`（1/true/yes/on）なら中継も起動せず D-Bus を一切渡さない。
+
 ### bind 一覧（最小構成、issue #11 の PoC を踏襲）
 
 読み取り専用: `/usr`（+ `/bin` `/lib` `/lib64` `/sbin` は symlink かディレクトリのまま複製）、`/etc/ssl`、
@@ -166,15 +184,17 @@ dotfiles がどこにあっても `EvalSymlinks` で追従する）。cwd の親
 `.wt` のほかのファイルや入れ物のほかの worktree は見せない。
 使うのは git リポジトリの外側にある台帳だけで、方針の実体は `.md` に限る。リポジトリに仕込まれた
 台帳や symlink で、鍵などのファイルが見えるのを防ぐため。
+`-d` なしでは作業フォルダと worktree の `gitdir` / `commondir` も読み取り専用（`--ro-bind`）で見せる。
 
-読み書き: `~/.gemini`（認証・conversations・brain・slot ファイル）、D-Bus セッションソケット
-（`DBUS_SESSION_BUS_ADDRESS` から解決。agy の OAuth トークンは Secret Service 経由で保存されており、
-このソケットを bind しないと再ログイン要求で落ちる）、cwd（`--chdir` も同じパス）。cwd が git worktree
-（`.git` がファイル）の場合は、その `gitdir` と `commondir` が worktree の親ディレクトリ配下にあるときに限り
-追加で読み書き bind する（symphony 方式。親ディレクトリの外に解決される場合は信用せずスキップする）。
+読み書き: `~/.gemini`（認証・conversations・brain・slot ファイル）、`-d` ありのときの作業フォルダと
+git worktree の `gitdir` / `commondir`、中継の D-Bus ソケット（既定。上記の `org.freedesktop.secrets`
+限定。`AGY_RUN_SANDBOX_DBUS=full` のときだけ元のソケット）、`-d` なしでも作業フォルダ直下の実体
+`.unit/local` だけ。cwd が git worktree（`.git` がファイル）の場合は、その `gitdir` と `commondir` が
+worktree の親ディレクトリ配下にあるときに限り bind する（symphony 方式。親ディレクトリの外に解決される
+場合は信用せずスキップする）。
 
 追加の bind が要るときは `AGY_RUN_SANDBOX_RO_BINDS` / `AGY_RUN_SANDBOX_RW_BINDS`（コロン区切り、
-存在しないパスは黙ってスキップ）で指定する。
+存在しないパスは黙ってスキップ）で指定する（`RW_BINDS` は最後に重ねる）。
 
 host の `GH_TOKEN`（無ければ `GITHUB_TOKEN`）があれば、サンドボックス内の `gh` / `git` の
 GitHub 認証が通るよう転送する。`~/.config/gh`（human の OAuth admin トークン）は bind しない。
@@ -208,13 +228,11 @@ GH_TOKEN が無い（未設定）場合はこのラッパーを挟まず、従�
 - **プロキシ env を無視する通信は記録に載らない**（生 UDP・QUIC・env を読まないプロセス等）。
   そうした通信も **遮断はしない**（要件どおり無制限）ため、完全な捕捉が必要な場合は
   `--unshare-net` + パケットキャプチャ方式への発展が別途必要（本実装は不採用）。
-- **D-Bus セッションバスを bind するため、サンドボックス内から D-Bus 経由のホスト操作が可能**
-  （隔離の穴）。将来的に `xdg-dbus-proxy --filter` で `org.freedesktop.secrets` のみへ絞れる。
-  当面の緩和策として、`AGY_RUN_SANDBOX_NO_DBUS=1`（1/true/yes/on）を付けると D-Bus セッション
-  ソケットを bind しない。issue #19（`-d` 実行時のモデルによる `systemd-run --user` escape）を
-  塞ぐが、Secret Service に OAuth トークンがある agy 実行は `Authentication required` で落ちる
-  トレードオフがある（issue #11）。Secret Service に依存しない環境（トークンが `~/.gemini` 直下に
-  平文で保存されている等）で opt-in する。
+- **D-Bus は既定で `org.freedesktop.secrets` だけに絞る**。`xdg-dbus-proxy` が無い・起動できない
+  環境で元のセッションソケットを渡したいときだけ `AGY_RUN_SANDBOX_DBUS=full` を明示する
+  （`systemd-run --user` 等で隔離外へ出られる経路が開くため、`warnings` に 1 件出る）。
+  D-Bus 自体を渡したくないときは `AGY_RUN_SANDBOX_NO_DBUS=1`（1/true/yes/on）を指定する
+  （中継も起動せず、Secret Service に依存する agy 認証は使えなくなる）。
 
 ## ビルド
 

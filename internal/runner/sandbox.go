@@ -24,13 +24,12 @@ import (
 // for turning the returned string into a pipe and wiring GHTokenFD.
 //
 // AGY_RUN_SANDBOX_NO_DBUS=1 opts out of forwarding the D-Bus session socket
-// into the sandbox (issue #19). The default forwards it because agy's OAuth
-// token lives in Secret Service (gnome-keyring) and unauthenticated runs die
-// with "Authentication required" (bisected in issue #11). Setting the opt-in
-// closes the systemd-run --user escape path that the D-Bus bind otherwise
-// exposes when -d (--dangerously-skip-permissions) is active — at the cost
-// of breaking Secret Service-backed auth. Users whose agy credentials are in
-// ~/.gemini directly (or who re-auth per session) can safely enable it.
+// into the sandbox (issue #19). Otherwise the default is to start a filtered
+// xdg-dbus-proxy (see attempt in runner.go), so only org.freedesktop.secrets
+// is reachable and the systemd-run --user escape path is closed. Setting the
+// opt-out closes the D-Bus path entirely — at the cost of breaking Secret
+// Service-backed auth. Users whose agy credentials are in ~/.gemini directly
+// (or who re-auth per session) can safely enable it.
 func sandboxOptions(opt Options, cwd, proxyAddr string) (sandbox.Options, string) {
 	getenv := opt.Getenv
 	if getenv == nil {

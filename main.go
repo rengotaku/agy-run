@@ -61,7 +61,11 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
     -W  agy の作業ディレクトリ（cmd.Dir）を固定（--workspace も可）。
         agy の RUN_COMMAND(build/test) の cwd 誤解決を防ぐ。対象リポの main
         worktree を渡すのが推奨。省略時は呼び出し元 cwd を継承。
-    -d  --dangerously-skip-permissions を付与（読み取り/調査主体のタスク限定）
+    -d  agy へ --dangerously-skip-permissions を付与する（作業フォルダ・git worktree の
+        gitdir/commondir も書き込み可で bind）。書き込みを伴う作業のときだけ付け、
+        読み取りだけでよい調査には付けない。
+        -d なしでは作業フォルダと gitdir/commondir を読み取り専用（--ro-bind）で bind し、
+        作業フォルダ直下の実体 .unit/local だけを書き込み可で重ねる（cw の会話記録用）。
     -a  agy へそのまま渡す追加引数（繰り返し可。例: -a --add-dir -a /path/to/repo）
     --wait-quota  rate_limited かつログに "Resets in ..." があれば、リセットまで
         1回だけ待機して再試行（上限 AGY_RUN_MAX_QUOTA_WAIT）。
@@ -113,12 +117,15 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
                              フラグ未指定時のみ参照（既定は ON）
     AGY_RUN_SANDBOX_RO_BINDS 追加の読み取り専用 bind（コロン区切り、存在しないパスは無視）
     AGY_RUN_SANDBOX_RW_BINDS 追加の書き込み可 bind（コロン区切り、存在しないパスは無視）
-    AGY_RUN_SANDBOX_NO_DBUS  1/true/yes/on で D-Bus セッションソケットを sandbox に bind
-                             しない。issue #19 の systemd-run --user 経由の escape 経路
-                             （-d 実行時にモデルがサンドボックス外へコマンドを飛ばせる）
-                             を塞ぐ。既定は bind する（agy の OAuth トークンが Secret
-                             Service にあると "Authentication required" で落ちるため。
-                             issue #11）。Secret Service に依存しない環境で有効化推奨
+    AGY_RUN_SANDBOX_DBUS  既定では xdg-dbus-proxy を起動し、org.freedesktop.secrets だけに絞った
+                             中継ソケットを sandbox に見せる（元のセッションソケットは見せない）。
+                             中継は 0700 の新規一時ディレクトリにソケットを作り、終了時に必ず片付ける。
+                             xdg-dbus-proxy が無い・起動できないときは元のソケットを黙って渡さず
+                             reason: dbus_proxy_unavailable で失敗する。full を明示したときだけ
+                             今までどおり元のソケットを bind し、warnings に 1 件出す
+    AGY_RUN_SANDBOX_NO_DBUS  1/true/yes/on で D-Bus を一切 sandbox に渡さず、中継も起動しない。
+                             Secret Service に依存しない環境で有効（既定は xdg-dbus-proxy 経由で
+                             org.freedesktop.secrets のみ通す）。
 
 出力（stdout = JSON 1個。stderr は cooldown 通知や stall/timeout のログ末尾など人向けのみ）:
     {

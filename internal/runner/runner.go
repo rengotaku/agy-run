@@ -487,11 +487,11 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 	// this must never block a run, so the caller sees a warning instead of an
 	// error (issue #15).
 	var netLogPath string
-	var sandboxWarn string
+	var sandboxWarnings []string
 	var extraFiles []*os.File
 	if cfg.Sandbox {
 		if _, err := exec.LookPath("bwrap"); err != nil {
-			sandboxWarn = "bwrap (bubblewrap) が未導入のため、このrunは非サンドボックスで実行しました（FS隔離・通信記録なし）。bubblewrap を入れると --sandbox の隔離＋記録が有効になります。"
+			sandboxWarnings = append(sandboxWarnings, "bwrap (bubblewrap) が未導入のため、このrunは非サンドボックスで実行しました（FS隔離・通信記録なし）。bubblewrap を入れると --sandbox の隔離＋記録が有効になります。")
 			cfg.Sandbox = false
 		}
 	}
@@ -523,6 +523,40 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		}
 
 		sbOpt, ghToken := sandboxOptions(opt, effectiveWorkDir(cfg), "http://"+addr)
+		sbOpt.Dangerous = cfg.Dangerous
+
+		// D-Bus: by default expose only a private xdg-dbus-proxy socket
+		// filtered to org.freedesktop.secrets. The original session bus socket
+		// is never bind-mounted, so systemd-run --user (org.freedesktop.systemd1)
+		// is unreachable from the sandbox even with -d. If the proxy binary is
+		// unavailable, fail closed instead of silently exposing the full bus;
+		// AGY_RUN_SANDBOX_DBUS=full restores the old full-bus bind explicitly
+		// with one warning.
+		if sbOpt.DBusAddress != "" {
+			getenv := opt.Getenv
+			if getenv == nil {
+				getenv = os.Getenv
+			}
+			if strings.EqualFold(strings.TrimSpace(getenv("AGY_RUN_SANDBOX_DBUS")), "full") {
+				sandboxWarnings = append(sandboxWarnings,
+					"AGY_RUN_SANDBOX_DBUS=full を指定したため、D-Bus の絞り込みを行わず元のセッションソケットを sandbox に bind しています（systemd-run --user 等で隔離外へ出られる経路が開きます）。")
+			} else {
+				dbusProxy, derr := sandbox.StartDBusProxy(sbOpt.DBusAddress)
+				if derr != nil {
+					_ = bodyCap.Close()
+					return emit.Result{
+						ExitCode: config.ExitUsage,
+						Error: &emit.Error{
+							Reason: "dbus_proxy_unavailable",
+							Detail: derr.Error(),
+							Hint:   "xdg-dbus-proxy を導入するか、隔離を弱めることを理解した上で AGY_RUN_SANDBOX_DBUS=full を明示してください。",
+						},
+					}, config.ExitUsage, logFile
+				}
+				defer dbusProxy.Stop()
+				sbOpt.DBusProxySocket = dbusProxy.Socket()
+			}
+		}
 
 		// GH_TOKEN is handed to bwrap through a pipe, never through argv/env
 		// of bwrap itself (issue #25 — /proc/<pid>/cmdline is world-readable
@@ -675,8 +709,8 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 
 	// Assemble the single result object shared by every exit path.
 	r := emit.Result{Body: body}
-	if sandboxWarn != "" {
-		r.Warnings = append(r.Warnings, sandboxWarn)
+	if len(sandboxWarnings) > 0 {
+		r.Warnings = append(r.Warnings, sandboxWarnings...)
 	}
 	if model != "" {
 		r.Model = model
