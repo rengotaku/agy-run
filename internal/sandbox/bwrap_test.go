@@ -679,3 +679,62 @@ func TestBuildArgsLedgerSearchStopsAtWorldWritableDir(t *testing.T) {
 		t.Errorf("ledger in a world-writable dir must not be exposed: %v", got)
 	}
 }
+
+// リポジトリに仕込まれた台帳と symlink で、鍵などのファイルを見せないこと。
+func TestBuildArgsLedgerInsideRepositoryIsIgnored(t *testing.T) {
+	home := t.TempDir()
+	container := filepath.Join(home, "repo")
+	wt := filepath.Join(container, "main")
+	secret := filepath.Join(home, ".ssh", "id_demo.md")
+	cwd := filepath.Join(wt, "sub", "deep")
+	for _, d := range []string{filepath.Join(wt, ".git"), filepath.Join(wt, ".wt"), filepath.Dir(secret), cwd} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{filepath.Join(container, ".worktrees.json"), filepath.Join(wt, ".worktrees.json"), secret} {
+		if err := os.WriteFile(f, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(secret, filepath.Join(wt, ".wt", "ai-policy.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	joined := strings.Join(BuildArgs(Options{Home: home, Cwd: cwd}), "\n")
+	if strings.Contains(joined, "id_demo") {
+		t.Errorf("リポジトリの中の symlink の先が見えている: %s", joined)
+	}
+	ledger := filepath.Join(container, ".worktrees.json")
+	if !strings.Contains(joined, "--ro-bind\n"+ledger+"\n"+ledger) {
+		t.Errorf("本物の入れ物の台帳が見えていない: %s", joined)
+	}
+}
+
+func TestBuildArgsLedgerPolicyMustBeMarkdown(t *testing.T) {
+	home := t.TempDir()
+	container := filepath.Join(home, "repo")
+	cwd := filepath.Join(container, "main")
+	secret := filepath.Join(home, ".ssh", "id_demo")
+	for _, d := range []string{cwd, filepath.Join(container, ".wt"), filepath.Dir(secret)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{filepath.Join(container, ".worktrees.json"), secret} {
+		if err := os.WriteFile(f, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(secret, filepath.Join(container, ".wt", "ai-policy.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	joined := strings.Join(BuildArgs(Options{Home: home, Cwd: cwd}), "\n")
+	if strings.Contains(joined, "id_demo") {
+		t.Errorf(".md でない実体が見えている: %s", joined)
+	}
+	if !strings.Contains(joined, filepath.Join(container, ".worktrees.json")) {
+		t.Errorf("台帳が見えていない: %s", joined)
+	}
+}

@@ -276,7 +276,9 @@ func worktreeLedgerROBinds(cwd, home string) [][2]string {
 	if pinfo, perr := os.Lstat(policy); perr == nil && (pinfo.Mode().IsRegular() || pinfo.Mode()&os.ModeSymlink != 0) {
 		real, rerr := filepath.EvalSymlinks(policy)
 		if rerr == nil {
-			if rinfo, serr := os.Stat(real); serr == nil && rinfo.Mode().IsRegular() {
+			// 実体は方針の文書（.md）に限る。別のファイル（鍵など）を指す symlink を
+			// 置かれても、sandbox の中に見せない。
+			if rinfo, serr := os.Stat(real); serr == nil && rinfo.Mode().IsRegular() && filepath.Ext(real) == ".md" {
 				binds = append(binds, [2]string{real, policy})
 			}
 		}
@@ -302,12 +304,29 @@ func findWorktreeContainer(cwd, home string) string {
 			return ""
 		}
 		info, err := os.Lstat(filepath.Join(dir, ".worktrees.json"))
-		if err == nil && info.Mode().IsRegular() {
+		if err == nil && info.Mode().IsRegular() && !insideGitTree(dir, home) {
 			return dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			return ""
+		}
+		dir = parent
+	}
+}
+
+// insideGitTree reports whether dir, or any directory above it (up to Home),
+// holds a .git entry. A real worktree container sits outside every repository,
+// so a ledger found inside one was committed by that repository and must not
+// decide what the sandbox can see.
+func insideGitTree(dir, home string) bool {
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || (home != "" && sameDir(parent, home)) {
+			return false
 		}
 		dir = parent
 	}
