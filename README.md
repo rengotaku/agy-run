@@ -107,7 +107,7 @@ stdout には常に 1 つの JSON オブジェクトが出力されます。
 | exit code | reason | 意味・発生条件 |
 | --- | --- | --- |
 | 0 | なし | 正常終了 |
-| 2 | `unknown_model`, `invalid_model_alias`, `models_file_error`, `unknown_model_alias`, `no_available_model` 等 | CLI 引数エラー / モデル名・エイリアス不正 |
+| 2 | `unknown_model`, `invalid_model_alias`, `models_file_error`, `unknown_model_alias`, `no_available_model`, `dbus_proxy_unavailable` 等 | CLI 引数エラー / モデル名・エイリアス不正 / D-Bus の中継を起動できない |
 | 4 | `lock_timeout` | スロットロック待ちタイムアウト（`-w` 秒以内に並列枠を獲得できず） |
 | 42 | `rate_limited` | レート制限（本文ゼロかつログに 429 等のシグネチャ） |
 | 43 | `artifact_missing` | 成果物生成失敗（成果物生成ツール呼出ありかつ artifacts ゼロ） |
