@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func newTestProxy(t *testing.T, runID string, out io.Writer) (*Proxy, string) {
@@ -247,6 +248,238 @@ func TestOpenLogFileAppendsAcrossOpens(t *testing.T) {
 	}
 	if string(data) != "line1\nline2\n" {
 		t.Errorf("content = %q, want both lines appended", data)
+	}
+}
+
+func stopProxyWithin(t *testing.T, p *Proxy, d time.Duration) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- p.Stop() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(d):
+		t.Fatalf("Stop did not return within %v", d)
+		return nil
+	}
+}
+
+func TestProxyForwardToKeepAliveServerDoesNotBlockStop(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("keepalive-body"))
+	}))
+	t.Cleanup(func() {
+		backend.CloseClientConnections()
+		backend.Close()
+	})
+
+	var logBuf bytes.Buffer
+	p, addr := newTestProxy(t, "run-keepalive", &logBuf)
+
+	proxyURL, err := url.Parse("http://" + addr)
+	if err != nil {
+		t.Fatalf("parse proxy addr: %v", err)
+	}
+	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr}
+
+	resp, err := client.Get(backend.URL)
+	if err != nil {
+		t.Fatalf("GET via proxy: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(body) != "keepalive-body" {
+		t.Fatalf("body = %q, want keepalive-body", body)
+	}
+
+	if err := stopProxyWithin(t, p, time.Second); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	lines := jsonLines(t, logBuf.String())
+	if len(lines) != 1 {
+		t.Fatalf("want 1 log line, got %d: %s", len(lines), logBuf.String())
+	}
+}
+
+func TestProxyStopIsBoundedWithOpenTunnel(t *testing.T) {
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen backend: %v", err)
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := backend.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	t.Cleanup(func() {
+		_ = backend.Close()
+	})
+
+	var logBuf bytes.Buffer
+	p, addr := newTestProxy(t, "run-tunnel-stop", &logBuf)
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	target := backend.Addr().String()
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read CONNECT status: %v", err)
+	}
+	if !strings.Contains(status, "200") {
+		t.Fatalf("CONNECT status = %q, want 200", status)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read CONNECT headers: %v", err)
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+
+	var backendConn net.Conn
+	select {
+	case backendConn = <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("backend did not receive the tunnel connection")
+	}
+	t.Cleanup(func() { _ = backendConn.Close() })
+
+	// Leave both sides open (no writes, no closes) and call Stop.
+	if err := stopProxyWithin(t, p, 4*time.Second); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	lines := jsonLines(t, logBuf.String())
+	if len(lines) != 1 {
+		t.Fatalf("want 1 log line, got %d: %s", len(lines), logBuf.String())
+	}
+}
+
+func TestProxyStopIsBoundedWhenServerIgnoresClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen raw server: %v", err)
+	}
+	hold := make(chan struct{})
+	t.Cleanup(func() {
+		close(hold)
+		_ = ln.Close()
+	})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		br := bufio.NewReader(c)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == "\r\n" || line == "\n" {
+				break
+			}
+		}
+		// Deliberately ignore Connection: close and keep the socket open.
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nhello-server")
+		<-hold
+	}()
+
+	var logBuf bytes.Buffer
+	p, addr := newTestProxy(t, "run-ignore-close", &logBuf)
+	client := proxyClient(t, addr, false)
+
+	resp, err := client.Get("http://" + ln.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("GET via proxy: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(body) != "hello-server" {
+		t.Fatalf("body = %q, want hello-server", body)
+	}
+
+	if err := stopProxyWithin(t, p, 4*time.Second); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestProxyStopWaitsForInFlightResponse(t *testing.T) {
+	started := make(chan struct{})
+	var once sync.Once
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		time.Sleep(500 * time.Millisecond)
+		_, _ = w.Write([]byte("slow-response-body"))
+	}))
+	defer backend.Close()
+
+	var logBuf bytes.Buffer
+	p, addr := newTestProxy(t, "run-inflight", &logBuf)
+	client := proxyClient(t, addr, false)
+
+	type result struct {
+		body string
+		err  error
+	}
+	res := make(chan result, 1)
+	go func() {
+		resp, err := client.Get(backend.URL)
+		if err != nil {
+			res <- result{err: err}
+			return
+		}
+		b, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr != nil {
+			res <- result{err: rerr}
+			return
+		}
+		res <- result{body: string(b)}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach backend")
+	}
+
+	if err := stopProxyWithin(t, p, 4*time.Second); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	select {
+	case r := <-res:
+		if r.err != nil {
+			t.Fatalf("GET: %v", r.err)
+		}
+		if r.body != "slow-response-body" {
+			t.Fatalf("body = %q, want slow-response-body", r.body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not receive the full response")
 	}
 }
 

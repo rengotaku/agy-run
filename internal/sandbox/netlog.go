@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -46,13 +47,21 @@ type Proxy struct {
 
 	ln net.Listener
 	wg sync.WaitGroup
+
+	connMu   sync.Mutex
+	conns    map[net.Conn]struct{}
+	stopping bool
+
+	dialCtx    context.Context
+	cancelDial context.CancelFunc
 }
 
 // NewProxy returns a Proxy that appends one JSON line per connection to out.
 // out does not need to be safe for concurrent writers itself — Proxy
 // serializes every write with its own mutex.
 func NewProxy(runID string, out io.Writer) *Proxy {
-	return &Proxy{RunID: runID, out: out, now: time.Now}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Proxy{RunID: runID, out: out, now: time.Now, dialCtx: ctx, cancelDial: cancel}
 }
 
 // OpenLogFile opens (creating parent dirs and the file as needed) the shared
@@ -80,15 +89,72 @@ func (p *Proxy) Start() (addr string, err error) {
 	return ln.Addr().String(), nil
 }
 
-// Stop closes the listener and waits for every in-flight connection to
-// finish (and its log line to be written) before returning.
+// Stop closes the listener and waits up to 2 seconds for in-flight
+// connections to finish and write their log lines. If any are still open
+// after that, it closes every remaining connection on both sides (and cancels
+// any dial still in progress), waits for their log lines to be written, and
+// returns. It never waits indefinitely.
 func (p *Proxy) Stop() error {
 	if p.ln == nil {
 		return nil
 	}
 	err := p.ln.Close()
-	p.wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		p.cancelDial()
+		return err
+	case <-timer.C:
+	}
+
+	p.connMu.Lock()
+	p.stopping = true
+	open := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		open = append(open, c)
+	}
+	p.connMu.Unlock()
+
+	p.cancelDial()
+	for _, c := range open {
+		_ = c.Close()
+	}
+	<-done
 	return err
+}
+
+// trackConn records an open connection so Stop can forcibly close it if it
+// outlives the grace period. It returns false when Stop has already started
+// force-closing connections; the caller should close c and return.
+func (p *Proxy) trackConn(c net.Conn) bool {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.stopping {
+		return false
+	}
+	if p.conns == nil {
+		p.conns = make(map[net.Conn]struct{})
+	}
+	p.conns[c] = struct{}{}
+	return true
+}
+
+func (p *Proxy) untrackConn(c net.Conn) {
+	p.connMu.Lock()
+	delete(p.conns, c)
+	p.connMu.Unlock()
+}
+
+func (p *Proxy) dial(target string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(p.dialCtx, "tcp", target)
 }
 
 func (p *Proxy) serve() {
@@ -108,6 +174,10 @@ func (p *Proxy) serve() {
 
 func (p *Proxy) handleConn(c net.Conn) {
 	defer func() { _ = c.Close() }()
+	if !p.trackConn(c) {
+		return
+	}
+	defer p.untrackConn(c)
 	start := p.now()
 	br := bufio.NewReader(c)
 	req, err := http.ReadRequest(br)
@@ -132,12 +202,18 @@ func (p *Proxy) handleConnect(c net.Conn, br *bufio.Reader, req *http.Request, s
 	}
 	host, port := splitHostPort(target)
 
-	dst, err := net.Dial("tcp", target)
+	dst, err := p.dial(target)
 	if err != nil {
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: err.Error()}, start)
 		return
 	}
+	if !p.trackConn(dst) {
+		_ = dst.Close()
+		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: "proxy stopped"}, start)
+		return
+	}
+	defer p.untrackConn(dst)
 	defer func() { _ = dst.Close() }()
 
 	if _, werr := c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); werr != nil {
@@ -165,12 +241,18 @@ func (p *Proxy) handleForward(c net.Conn, req *http.Request, start time.Time) {
 	target := net.JoinHostPort(host, portStr)
 	_, port := splitHostPort(target)
 
-	dst, err := net.Dial("tcp", target)
+	dst, err := p.dial(target)
 	if err != nil {
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: err.Error()}, start)
 		return
 	}
+	if !p.trackConn(dst) {
+		_ = dst.Close()
+		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: "proxy stopped"}, start)
+		return
+	}
+	defer p.untrackConn(dst)
 	defer func() { _ = dst.Close() }()
 
 	// RequestURI must be cleared before Write reuses this Request as an
@@ -178,6 +260,7 @@ func (p *Proxy) handleForward(c net.Conn, req *http.Request, start time.Time) {
 	// ("GET /path HTTP/1.1") from req.URL/req.Host, which is what an origin
 	// server expects (it is not itself a proxy).
 	req.RequestURI = ""
+	req.Close = true
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authorization")
 
