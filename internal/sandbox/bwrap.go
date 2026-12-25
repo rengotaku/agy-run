@@ -127,6 +127,9 @@ func BuildArgs(opt Options) []string {
 		for _, b := range resolveGitWorktreeBinds(opt.Cwd) {
 			add("--bind", b, b)
 		}
+		for _, b := range worktreeLedgerROBinds(opt.Cwd, opt.Home) {
+			add("--ro-bind", b[0], b[1])
+		}
 	}
 
 	for _, p := range opt.ExtraROBinds {
@@ -240,6 +243,104 @@ func geminiConfigROBinds(home string) []string {
 	}
 	sort.Strings(binds)
 	return binds
+}
+
+// worktreeLedgerROBinds returns the read-only {src, dst} binds that expose the
+// worktree container's ledger and policy to the sandbox: <container>/.worktrees.json
+// and <container>/.wt/ai-policy.md (resolved symlink target shown at the policy
+// path). It only binds those two individual files — other .wt entries and
+// sibling worktrees stay hidden. Returns nil when no ledger is found.
+func worktreeLedgerROBinds(cwd, home string) [][2]string {
+	if cwd == "" {
+		return nil
+	}
+	cwd = filepath.Clean(cwd)
+	if home != "" {
+		home = filepath.Clean(home)
+		if sameDir(cwd, home) {
+			return nil
+		}
+	}
+	container := findWorktreeContainer(cwd, home)
+	if container == "" {
+		return nil
+	}
+	ledger := filepath.Join(container, ".worktrees.json")
+	info, err := os.Lstat(ledger)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	binds := [][2]string{{ledger, ledger}}
+
+	policy := filepath.Join(container, ".wt", "ai-policy.md")
+	if pinfo, perr := os.Lstat(policy); perr == nil && (pinfo.Mode().IsRegular() || pinfo.Mode()&os.ModeSymlink != 0) {
+		real, rerr := filepath.EvalSymlinks(policy)
+		if rerr == nil {
+			// 実体は方針の文書（.md）に限る。別のファイル（鍵など）を指す symlink を
+			// 置かれても、sandbox の中に見せない。
+			if rinfo, serr := os.Stat(real); serr == nil && rinfo.Mode().IsRegular() && filepath.Ext(real) == ".md" {
+				binds = append(binds, [2]string{real, policy})
+			}
+		}
+	}
+	return binds
+}
+
+// findWorktreeContainer walks upward from cwd's parent looking for the first
+// directory holding a regular .worktrees.json file. It stops before examining
+// Home (comparing by identity so a symlinked Home is still recognized), stops
+// at world-writable directories (e.g. /tmp) so shared locations cannot inject a
+// ledger, and stops at the filesystem root for cwds outside Home.
+func findWorktreeContainer(cwd, home string) string {
+	dir := filepath.Dir(cwd)
+	for {
+		if dir == string(filepath.Separator) {
+			return ""
+		}
+		if home != "" && sameDir(dir, home) {
+			return ""
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() && info.Mode().Perm()&0o002 != 0 {
+			return ""
+		}
+		info, err := os.Lstat(filepath.Join(dir, ".worktrees.json"))
+		if err == nil && info.Mode().IsRegular() && !insideGitTree(dir, home) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// insideGitTree reports whether dir, or any directory above it (up to Home),
+// holds a .git entry. A real worktree container sits outside every repository,
+// so a ledger found inside one was committed by that repository and must not
+// decide what the sandbox can see.
+func insideGitTree(dir, home string) bool {
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || (home != "" && sameDir(parent, home)) {
+			return false
+		}
+		dir = parent
+	}
+}
+
+// sameDir reports whether a and b refer to the same directory, resolving
+// symlinks via os.SameFile so a symlinked Home still matches its real path.
+func sameDir(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	return aerr == nil && berr == nil && os.SameFile(ai, bi)
 }
 
 // resolveGitWorktreeBinds returns the extra rw binds a git worktree cwd needs
