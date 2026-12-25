@@ -131,6 +131,9 @@ func BuildArgs(opt Options) []string {
 		for _, real := range geminiConfigROBinds(opt.Home) {
 			add("--ro-bind", real, real)
 		}
+		if src, dst, ok := miseConfigROBind(opt.Home); ok {
+			add("--ro-bind", src, dst)
+		}
 	}
 	addHomeBinds()
 
@@ -280,6 +283,38 @@ func geminiConfigROBinds(home string) []string {
 	}
 	sort.Strings(binds)
 	return binds
+}
+
+// miseConfigROBind returns the read-only bind that exposes only
+// <home>/.config/mise/config.toml to the sandbox. A symlink is resolved so its
+// regular-file target is shown at the same config.toml path. Missing,
+// directory, broken-symlink, or non-regular targets return ok=false. Nothing
+// else under ~/.config is exposed and ~/.config itself is never bound.
+func miseConfigROBind(home string) (src, dst string, ok bool) {
+	if home == "" {
+		return "", "", false
+	}
+	path := filepath.Join(home, ".config", "mise", "config.toml")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", "", false
+	}
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		real, rerr := filepath.EvalSymlinks(path)
+		if rerr != nil {
+			return "", "", false
+		}
+		rinfo, serr := os.Stat(real)
+		if serr != nil || !rinfo.Mode().IsRegular() {
+			return "", "", false
+		}
+		return real, path, true
+	case info.Mode().IsRegular():
+		return path, path, true
+	default:
+		return "", "", false
+	}
 }
 
 // worktreeLedgerROBinds returns the read-only {src, dst} binds that expose the

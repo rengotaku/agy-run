@@ -76,6 +76,25 @@ func TestDBusProxyStartsWithSecretsOnly(t *testing.T) {
 	if calls != 1 {
 		t.Errorf("xdg-dbus-proxy started %d time(s), want 1\nlog:\n%s", calls, data)
 	}
+	// 中継には --fd=3 が渡される。既存の引数並び（アドレス・ソケット・
+	// フィルタ）が変わっていないことを確かめるため、--fd を分けてから
+	// 下の wantArgs と突き合わせる。
+	foundFD := false
+	kept := make([]string, 0, len(args))
+	for _, a := range args {
+		if strings.HasPrefix(a, "--fd=") {
+			foundFD = true
+			if a != "--fd=3" {
+				t.Errorf("proxy --fd arg = %q, want --fd=3", a)
+			}
+			continue
+		}
+		kept = append(kept, a)
+	}
+	if !foundFD {
+		t.Errorf("proxy args missing --fd=3: %v", args)
+	}
+	args = kept
 	wantArgs := []string{addr, p.Socket(), "--filter", "--talk=org.freedesktop.secrets"}
 	if len(args) != len(wantArgs) {
 		t.Errorf("proxy args = %v, want %v", args, wantArgs)
