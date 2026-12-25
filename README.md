@@ -162,13 +162,22 @@ AGY_RUN_SANDBOX=0 agy-run -W ~/code/myrepo/main -d "調査してほしい内容.
 - **`-d` あり（`--dangerously-skip-permissions`）**: 作業フォルダと `gitdir` / `commondir` を今までどおり書き込み可
   （`--bind`）で見せる。`agy` には `--dangerously-skip-permissions` を渡す。
 - **D-Bus**: 既定ではサンドボックス外で
-  `xdg-dbus-proxy <元のアドレス> <一時ディレクトリ>/bus --filter --talk=org.freedesktop.secrets`
+  `xdg-dbus-proxy <元のアドレス> <一時ディレクトリ>/bus --filter --talk=org.freedesktop.secrets --fd=3`
   を起動し、できた中継ソケットだけを bind して `DBUS_SESSION_BUS_ADDRESS` をそこへ向ける。元のセッション
   ソケットは bind しないため、`systemd-run --user`（`org.freedesktop.systemd1`）経由で隔離環境の外へ出る経路は
-  塞がれる。一時ディレクトリは毎回 `0700` で新しく作り、ソケットができるまで最大 3 秒待つ。正常終了・時間切れ・
-  シグナルのどの終わり方でも中継プロセスと一時ディレクトリを片付ける。`xdg-dbus-proxy` が無い・起動できないときは
-  元のソケットを黙って渡さず、`reason: dbus_proxy_unavailable` で失敗する。
-  どうしても今までどおり元のソケットを渡すときだけ `AGY_RUN_SANDBOX_DBUS=full` を明示する（このときは
+  塞がれる。
+  一時ディレクトリは毎回 `0700` で新しく作り、`XDG_RUNTIME_DIR` の下に置く（未設定・存在しない・作れない、
+  またはソケットのパスが 107 バイトを超えるときは `os.TempDir()` へ戻る。どちらでも 107 バイトを超えるときは
+  起動せず、パスが長いことを書いたエラーを返す）。中継にはパイプの書き込み側を `--fd=3` で渡し、agy-run は
+  読み込み側を実行中ずっと開いておくため、agy-run が `SIGKILL` や OOM を含むどの終わり方をしても読み込み側が
+  閉じて中継は自分で終わる。ディレクトリは次に中継を起動するときに片付ける。ディレクトリ内の `lock` の
+  `flock` を取れたものだけを消し、`lock` が無いもの・`agy-run-dbus-` で始まらないもの・symlink・別ユーザーの
+  ものには触れない。
+  準備ができると中継は `--fd` に 1 バイト書くので、それを読めたかソケットができた時点で先へ進み、先に
+  中継が終わったら待たずに失敗する。標準エラーの末尾（最大 500 バイト）を `error.detail` に入れ、待つ上限は
+  3 秒のまま。正常終了・時間切れ・シグナルのどの終わり方でも中継プロセスと一時ディレクトリを片付ける。
+  `xdg-dbus-proxy` が無い・起動できないときは元のソケットを黙って渡さず、`reason: dbus_proxy_unavailable` で
+  失敗する。どうしても今までどおり元のソケットを渡すときだけ `AGY_RUN_SANDBOX_DBUS=full` を明示する（このときは
   `warnings` に 1 件出す）。`AGY_RUN_SANDBOX_NO_DBUS=1`（1/true/yes/on）なら中継も起動せず D-Bus を一切渡さない。
 
 ### bind 一覧（最小構成、issue #11 の PoC を踏襲）
@@ -176,7 +185,9 @@ AGY_RUN_SANDBOX=0 agy-run -W ~/code/myrepo/main -d "調査してほしい内容.
 読み取り専用: `/usr`（+ `/bin` `/lib` `/lib64` `/sbin` は symlink かディレクトリのまま複製）、`/etc/ssl`、
 `/etc/resolv.conf` `/etc/hosts` `/etc/passwd` `/etc/group` `/etc/machine-id`（存在すれば）、`~/.local`
 （agy / agy-run 本体）、`~/.gemini/config/*` の **symlink 先の実体パス**（`skills.json` / `rules/` 等。
-dotfiles がどこにあっても `EvalSymlinks` で追従する）。cwd の親から上へたどって最初に見つかった
+dotfiles がどこにあっても `EvalSymlinks` で追従する）、`~/.config/mise/config.toml`（あるときだけ。
+symlink なら実体の通常ファイルを同じ `config.toml` のパスに見せる。通常ファイルでなければ見せず、
+`~/.config` のほかのものは bind しない）、cwd の親から上へたどって最初に見つかった
 通常ファイル `.worktrees.json` がある worktree の入れ物について、その `.worktrees.json`（台帳）と
 `.wt/ai-policy.md`（方針。symlink なら実体を解決し、入れ物側の `.wt/ai-policy.md` の位置に見せる。
 無ければ足さない）も読み取り専用で見せる。探索は `Home` に着いたらそこで止め（`Home` 自身は調べない）、

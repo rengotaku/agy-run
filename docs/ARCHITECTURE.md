@@ -16,7 +16,7 @@
 | `internal/ratelimit` | agy ログ内のレート制限/過負荷シグネチャのカウントおよび `Resets in ...` からの再試行待ち時間のパース。 |
 | `internal/runcmd` | agy ログから `CORTEX_STEP_TYPE_RUN_COMMAND` (build/test) ステップの失敗メッセージを検出。 |
 | `internal/runner` | 全体の実行制御。起動元プロセスグループからの切り離し、スロット取得、クールダウン処理、bwrap / netlog の準備、agy プロセスの起動と watchdog 監視、エラー判定と分類、フォールバック/クォータ待機ループ、結果の emit と index 追記の統括。 |
-| `internal/sandbox` | `bwrap` (Bubblewrap) によるファイルシステム隔離引数の構築、`GH_TOKEN` のパイプ経由注入、および HTTP(S) 通信を全記録するローカルフォワードプロキシ (`Proxy`) の提供。 |
+| `internal/sandbox` | `bwrap` (Bubblewrap) によるファイルシステム隔離引数の構築（`~/.gemini/config` と `~/.config/mise/config.toml` の読み取り専用 bind を含む）、`GH_TOKEN` のパイプ経由注入、`xdg-dbus-proxy` 中継の起動（`XDG_RUNTIME_DIR` 優先の置き場所・`--fd` による自動終了・`lock` の flock による古いディレクトリの片付け）、および HTTP(S) 通信を全記録するローカルフォワードプロキシ (`Proxy`) の提供。 |
 | `internal/slot` | スロットごとの flock ファイル (`.agy-run.slot.N`) による有界並列実行セマフォの制御とロック取得待ち処理。 |
 | `internal/watchdog` | アイドルタイムアウト (`AGY_RUN_IDLE_LIMIT`) と絶対上限タイムアウト (`AGY_RUN_ABS_LIMIT`) による 2 段階のプロセスキルフラグの監視および `Probe` による早期キル判定。 |
 | `internal/workspace` | agy の `settings.json` 内 `trustedWorkspaces` を読み取り、カレントディレクトリが非 trusted で兄弟 worktree が trusted の場合に発生する差分のずれを警告。 |
@@ -36,7 +36,7 @@
 5. スロットロック取得
    `internal/slot` パッケージの `Acquire` が `.agy-run.slot.N` に対する `flock` を取得する。指定時間（`-w` 秒）内に空きスロットを獲得できない場合は `ExitLockTimeout` (4) で終了する。
 6. サンドボックスとプロキシの起動
-   `internal/sandbox` パッケージが `--sandbox` 設定時（既定ON）に `net-access.jsonl` を開き、ローカルプロキシを起動して `bwrap` 引数を生成する。`GH_TOKEN` はパイプ経由でサンドボックス内部へ安全に渡される。
+   `internal/sandbox` パッケージが `--sandbox` 設定時（既定ON）に `net-access.jsonl` を開き、ローカルプロキシを起動して `bwrap` 引数を生成する。D-Bus は `xdg-dbus-proxy` を `XDG_RUNTIME_DIR` の下（使えない・ソケットのパスが 107 バイトを超えるなら `os.TempDir()`）の `0700` 一時ディレクトリで起動し、パイプの書き込み側を `--fd` で渡して読み込み側を保持する。agy-run が `SIGKILL` 等で落ちても中継は自分で終わり、次回起動時に `lock` の `flock` を取れた古いディレクトリだけを片付ける。準備完了の 1 バイトかソケット作成を待ち、先に中継が終われば待たずに失敗して標準エラーの末尾 500 バイトを `error.detail` に載せる。`bwrap` 引数には `~/.config/mise/config.toml` があればその 1 ファイルだけを読み取り専用で含め、`GH_TOKEN` はパイプ経由でサンドボックス内部へ安全に渡される。
 7. agy プロセスの起動と監視
    `internal/runner` パッケージが `bwrap`（または直接 `agy`）を起動し、標準出力を一時ファイルにキャプチャする。同時に `internal/watchdog` パッケージの監視ゴルーチンが動作し、ログ・本文・`transcript.jsonl` の更新日時を定期的に判定する。また `Probe` により非対話中の interactive OAuth 遷移（本文 0 バイトかつ一致行あり）を早期検知する。タイムアウトや認証要求の発生時はプロセスグループ全体を SIGKILL で停止する。
 8. 結果の収集とログ解析
