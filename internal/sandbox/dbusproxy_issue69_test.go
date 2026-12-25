@@ -391,3 +391,35 @@ func TestDBusProxyStopLeavesNoFds(t *testing.T) {
 		t.Errorf("open fds after Stop = %d, want %d (before start)", after, before)
 	}
 }
+
+// T2 の補強: 両方の置き場所でソケットのパスが長すぎるときは、中継を起動する前に拒否する。
+func TestDBusProxyLongPathRejectsBeforeLaunch(t *testing.T) {
+	longXDG := mkdirAtLen(t, t.TempDir(), 120)
+	longTMP := mkdirAtLen(t, t.TempDir(), 120)
+	t.Setenv("XDG_RUNTIME_DIR", longXDG)
+	t.Setenv("TMPDIR", longTMP)
+
+	binDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "launched")
+	t.Setenv("FAKE_PROXY_MARKER", marker)
+	// 仮に起動されたらソケット相当のファイルを作って居座り、StartDBusProxy が成功してしまう偽物。
+	writeExecutable(t, binDir, "xdg-dbus-proxy", "#!/bin/sh\necho launched > \"$FAKE_PROXY_MARKER\"\n: > \"$2\"\nwhile :; do sleep 1; done\n")
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	p, err := StartDBusProxy("unix:path=/tmp/nonexistent-bus")
+	if err == nil || p != nil {
+		if p != nil {
+			p.Stop()
+		}
+		t.Fatalf("StartDBusProxy succeeded with two 120-char dirs; want error without launch")
+	}
+	if _, serr := os.Stat(marker); !os.IsNotExist(serr) {
+		t.Errorf("xdg-dbus-proxy was launched despite long paths (marker stat err=%v)", serr)
+	}
+	if left := proxyDirsIn(t, longXDG); len(left) != 0 {
+		t.Errorf("long XDG_RUNTIME_DIR has leftover proxy dirs: %v", left)
+	}
+	if left := proxyDirsIn(t, longTMP); len(left) != 0 {
+		t.Errorf("long TMPDIR has leftover proxy dirs: %v", left)
+	}
+}

@@ -105,3 +105,44 @@ func TestDBusProxyCleansStaleDirs(t *testing.T) {
 		t.Errorf("(e) symlink target content was removed: %v", err)
 	}
 }
+
+// T4 の補強: symlink の先に flock を取れる lock があっても、symlink には触れない。
+func TestDBusProxyCleanupSkipsSymlinkWithLock(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", base)
+	t.Setenv("TMPDIR", base)
+
+	target := filepath.Join(base, "symlink-target-with-lock")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("target"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "agy-run-dbus-link-with-lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	writeExecutable(t, binDir, "xdg-dbus-proxy", "#!/bin/sh\n: > \"$2\"\nwhile :; do sleep 1; done\n")
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	p, err := StartDBusProxy("unix:path=/tmp/nonexistent-bus")
+	if err != nil {
+		t.Fatalf("StartDBusProxy: %v", err)
+	}
+	p.Stop()
+
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink %s with a lockable target was removed or changed (info=%v, err=%v)", link, info, err)
+	}
+	for _, f := range []string{filepath.Join(target, "lock"), filepath.Join(target, "keep.txt")} {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("symlink target file %s was removed: %v", f, err)
+		}
+	}
+}

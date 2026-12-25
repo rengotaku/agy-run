@@ -69,14 +69,15 @@ func (b *tailBuffer) Tail() string {
 // agy-run tears the proxy down with it. The directory itself is removed by
 // Stop, or by the next StartDBusProxy cleanup when the owner died abruptly.
 type DBusProxy struct {
-	cmd      *exec.Cmd
-	dir      string
-	socket   string
-	pipeRead *os.File
-	lockFile *os.File
-	waitDone chan struct{}
-	waitErr  error
-	once     sync.Once
+	cmd       *exec.Cmd
+	dir       string
+	socket    string
+	pipeRead  *os.File
+	lockFile  *os.File
+	readyDone chan struct{}
+	waitDone  chan struct{}
+	waitErr   error
+	once      sync.Once
 }
 
 // StartDBusProxy starts
@@ -132,12 +133,13 @@ func StartDBusProxy(addr string) (*DBusProxy, error) {
 	_ = pw.Close()
 
 	p := &DBusProxy{
-		cmd:      cmd,
-		dir:      dir,
-		socket:   socket,
-		pipeRead: pr,
-		lockFile: lockFile,
-		waitDone: make(chan struct{}),
+		cmd:       cmd,
+		dir:       dir,
+		socket:    socket,
+		pipeRead:  pr,
+		lockFile:  lockFile,
+		readyDone: make(chan struct{}),
+		waitDone:  make(chan struct{}),
 	}
 	go func() {
 		p.waitErr = cmd.Wait()
@@ -146,6 +148,7 @@ func StartDBusProxy(addr string) (*DBusProxy, error) {
 
 	readyCh := make(chan error, 1)
 	go func() {
+		defer close(p.readyDone)
 		var b [1]byte
 		_, rerr := pr.Read(b[:])
 		readyCh <- rerr
@@ -238,6 +241,9 @@ func (p *DBusProxy) Stop() {
 		if p.pipeRead != nil {
 			_ = p.pipeRead.Close()
 		}
+		if p.readyDone != nil {
+			<-p.readyDone
+		}
 		if p.waitDone != nil {
 			<-p.waitDone
 		} else if p.cmd != nil {
@@ -318,16 +324,28 @@ func createDBusProxyDir() (string, string, error) {
 }
 
 func lockProxyDir(dir string) (*os.File, error) {
-	lockPath := filepath.Join(dir, "lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	// Create and lock the file under a temporary name first, then publish it as
+	// "lock". A concurrent cleanup only treats a directory as stale when it has
+	// a "lock" file whose flock it can acquire, so this order closes the window
+	// between file creation and acquiring the lock.
+	tmp, err := os.CreateTemp(dir, ".lock-*")
 	if err != nil {
 		return nil, fmt.Errorf("create proxy lock: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
+	tmpPath := tmp.Name()
+	if err := syscall.Flock(int(tmp.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("lock proxy dir: %w", err)
 	}
-	return f, nil
+	lockPath := filepath.Join(dir, "lock")
+	if err := os.Rename(tmpPath, lockPath); err != nil {
+		_ = syscall.Flock(int(tmp.Fd()), syscall.LOCK_UN)
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("publish proxy lock: %w", err)
+	}
+	return tmp, nil
 }
 
 // cleanupStaleDBusProxyDirs removes leftover proxy directories in both the
