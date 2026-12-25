@@ -62,7 +62,8 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
         agy の RUN_COMMAND(build/test) の cwd 誤解決を防ぐ。対象リポの main
         worktree を渡すのが推奨。省略時は呼び出し元 cwd を継承。
     -d  agy へ --dangerously-skip-permissions を付与する（作業フォルダ・git worktree の
-        gitdir/commondir も書き込み可で bind。読み取り/調査主体のタスク限定）。
+        gitdir/commondir も書き込み可で bind）。書き込みを伴う作業のときだけ付け、
+        読み取りだけでよい調査には付けない。
         -d なしでは作業フォルダと gitdir/commondir を読み取り専用（--ro-bind）で bind し、
         作業フォルダ直下の実体 .unit/local だけを書き込み可で重ねる（cw の会話記録用）。
     -a  agy へそのまま渡す追加引数（繰り返し可。例: -a --add-dir -a /path/to/repo）

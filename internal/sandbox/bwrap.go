@@ -114,7 +114,10 @@ func BuildArgs(opt Options) []string {
 		add("--ro-bind-try", f, f)
 	}
 
-	if opt.Home != "" {
+	addHomeBinds := func() {
+		if opt.Home == "" {
+			return
+		}
 		localDir := filepath.Join(opt.Home, ".local")
 		if info, err := os.Stat(localDir); err == nil && info.IsDir() {
 			add("--ro-bind", localDir, localDir)
@@ -129,6 +132,7 @@ func BuildArgs(opt Options) []string {
 			add("--ro-bind", real, real)
 		}
 	}
+	addHomeBinds()
 
 	if opt.DBusProxySocket != "" {
 		add("--bind", opt.DBusProxySocket, opt.DBusProxySocket)
@@ -152,6 +156,12 @@ func BuildArgs(opt Options) []string {
 		}
 		for _, b := range worktreeLedgerROBinds(opt.Cwd, opt.Home) {
 			add("--ro-bind", b[0], b[1])
+		}
+		// cwd が Home 自身または Home の祖先のとき、後段の cwd bind が
+		// ~/.gemini（rw）や ~/.local / ~/.gemini/config（ro）を覆い隠す。
+		// 認証・会話記録に必要な Home 配下の bind を cwd の後にもう一度重ねる。
+		if opt.Home != "" && withinDir(opt.Cwd, opt.Home) {
+			addHomeBinds()
 		}
 	}
 

@@ -155,6 +155,55 @@ func TestBuildArgsUnitLocalSymlinkIsNotBound(t *testing.T) {
 	})
 }
 
+// cwd が Home 自身または Home の祖先でも、~/.gemini の rw bind と
+// ~/.local / ~/.gemini/config の ro bind が cwd の bind に隠されない。
+func TestBuildArgsCwdContainsHomeKeepsHomeBindsOnTop(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ancestor bool
+	}{
+		{name: "cwd is home"},
+		{name: "cwd is ancestor of home", ancestor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			for _, d := range []string{home, filepath.Join(home, ".gemini"), filepath.Join(home, ".local")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cwd := home
+			if tc.ancestor {
+				cwd = root
+			}
+			args := BuildArgs(Options{Home: home, Cwd: cwd})
+
+			cwdIdx := seqIndex(args, []string{"--ro-bind", cwd, cwd})
+			if cwdIdx < 0 {
+				t.Fatalf("missing read-only cwd bind: %v", args)
+			}
+			lastIdx := func(needle ...string) int {
+				idx := -1
+				for i := 0; i+len(needle) <= len(args); i++ {
+					if containsSeq(args[i:i+len(needle)], needle) {
+						idx = i
+					}
+				}
+				return idx
+			}
+			gemini := filepath.Join(home, ".gemini")
+			if idx := lastIdx("--bind", gemini, gemini); idx <= cwdIdx {
+				t.Errorf("~/.gemini writable bind must come after cwd bind (cwd=%d gemini=%d)\nargs: %v", cwdIdx, idx, args)
+			}
+			local := filepath.Join(home, ".local")
+			if idx := lastIdx("--ro-bind", local, local); idx <= cwdIdx {
+				t.Errorf("~/.local read-only bind must come after cwd bind (cwd=%d local=%d)\nargs: %v", cwdIdx, idx, args)
+			}
+		})
+	}
+}
+
 // 中継ソケットだけを bind し、元の D-Bus ソケットのパスは引数に出さない。
 func TestBuildArgsBindsProxySocketNotRealBus(t *testing.T) {
 	const origBus = "/run/user/1000/real-bus"
