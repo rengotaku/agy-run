@@ -127,6 +127,9 @@ func BuildArgs(opt Options) []string {
 		for _, b := range resolveGitWorktreeBinds(opt.Cwd) {
 			add("--bind", b, b)
 		}
+		for _, b := range worktreeLedgerROBinds(opt.Cwd, opt.Home) {
+			add("--ro-bind", b[0], b[1])
+		}
 	}
 
 	for _, p := range opt.ExtraROBinds {
@@ -240,6 +243,69 @@ func geminiConfigROBinds(home string) []string {
 	}
 	sort.Strings(binds)
 	return binds
+}
+
+// worktreeLedgerROBinds returns the read-only {src, dst} binds that expose the
+// worktree container's ledger and policy to the sandbox: <container>/.worktrees.json
+// and <container>/.wt/ai-policy.md (resolved symlink target shown at the policy
+// path). It only binds those two individual files — other .wt entries and
+// sibling worktrees stay hidden. Returns nil when no ledger is found.
+func worktreeLedgerROBinds(cwd, home string) [][2]string {
+	if cwd == "" {
+		return nil
+	}
+	cwd = filepath.Clean(cwd)
+	if home != "" {
+		home = filepath.Clean(home)
+		if cwd == home {
+			return nil
+		}
+	}
+	container := findWorktreeContainer(cwd, home)
+	if container == "" {
+		return nil
+	}
+	ledger := filepath.Join(container, ".worktrees.json")
+	info, err := os.Lstat(ledger)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	binds := [][2]string{{ledger, ledger}}
+
+	policy := filepath.Join(container, ".wt", "ai-policy.md")
+	if pinfo, perr := os.Lstat(policy); perr == nil && (pinfo.Mode().IsRegular() || pinfo.Mode()&os.ModeSymlink != 0) {
+		real, rerr := filepath.EvalSymlinks(policy)
+		if rerr == nil {
+			if rinfo, serr := os.Stat(real); serr == nil && rinfo.Mode().IsRegular() {
+				binds = append(binds, [2]string{real, policy})
+			}
+		}
+	}
+	return binds
+}
+
+// findWorktreeContainer walks upward from cwd's parent looking for the first
+// directory holding a regular .worktrees.json file. It stops before examining
+// Home, and stops at the filesystem root for cwds outside Home.
+func findWorktreeContainer(cwd, home string) string {
+	dir := filepath.Dir(cwd)
+	for {
+		if dir == string(filepath.Separator) {
+			return ""
+		}
+		if home != "" && dir == home {
+			return ""
+		}
+		info, err := os.Lstat(filepath.Join(dir, ".worktrees.json"))
+		if err == nil && info.Mode().IsRegular() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 // resolveGitWorktreeBinds returns the extra rw binds a git worktree cwd needs

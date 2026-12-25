@@ -370,3 +370,217 @@ func TestBuildArgsEmptyOptionsProducesNoHomeOrCwdBinds(t *testing.T) {
 		t.Errorf("no cwd given, --chdir should be absent: %v", got)
 	}
 }
+
+func seqIndex(a, needle []string) int {
+	for i := 0; i+len(needle) <= len(a); i++ {
+		if containsSeq(a[i:i+len(needle)], needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func mustMkdirAll(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// roBindsInto collects --ro-bind entries whose destination lies under dir.
+func roBindsInto(args []string, dir string) [][2]string {
+	var out [][2]string
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "--ro-bind" && withinDir(dir, args[i+2]) {
+			out = append(out, [2]string{args[i+1], args[i+2]})
+		}
+	}
+	return out
+}
+
+func setupLedgerContainer(t *testing.T) (container, worktree, policyReal string) {
+	t.Helper()
+	container = t.TempDir()
+	worktree = filepath.Join(container, "feat")
+	mustMkdirAll(t, worktree)
+	mustWriteFile(t, filepath.Join(container, ".worktrees.json"), "{}\n")
+	policyReal = filepath.Join(t.TempDir(), "ai-policy.md")
+	mustWriteFile(t, policyReal, "policy\n")
+	mustMkdirAll(t, filepath.Join(container, ".wt"))
+	if err := os.Symlink(policyReal, filepath.Join(container, ".wt", "ai-policy.md")); err != nil {
+		t.Fatal(err)
+	}
+	return container, worktree, policyReal
+}
+
+func TestBuildArgsWorktreeLedgerIsReadOnly(t *testing.T) {
+	container, worktree, policyReal := setupLedgerContainer(t)
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+
+	ledger := filepath.Join(container, ".worktrees.json")
+	policyPath := filepath.Join(container, ".wt", "ai-policy.md")
+
+	cwdIdx := seqIndex(got, []string{"--bind", worktree, worktree})
+	ledgerIdx := seqIndex(got, []string{"--ro-bind", ledger, ledger})
+	policyIdx := seqIndex(got, []string{"--ro-bind", policyReal, policyPath})
+	if cwdIdx < 0 {
+		t.Fatalf("missing cwd bind: %v", got)
+	}
+	if ledgerIdx < 0 {
+		t.Errorf("missing ledger ro-bind %s: %v", ledger, got)
+	}
+	if policyIdx < 0 {
+		t.Errorf("missing policy ro-bind %s -> %s: %v", policyReal, policyPath, got)
+	}
+	if ledgerIdx >= 0 && ledgerIdx <= cwdIdx {
+		t.Errorf("ledger ro-bind must come after cwd bind (cwd=%d ledger=%d)", cwdIdx, ledgerIdx)
+	}
+	if policyIdx >= 0 && policyIdx <= cwdIdx {
+		t.Errorf("policy ro-bind must come after cwd bind (cwd=%d policy=%d)", cwdIdx, policyIdx)
+	}
+	if containsSeq(got, []string{"--bind", ledger, ledger}) {
+		t.Errorf("ledger must not be writable: %v", got)
+	}
+	if containsSeq(got, []string{"--bind", policyPath, policyPath}) {
+		t.Errorf("policy must not be writable: %v", got)
+	}
+
+	ro := roBindsInto(got, container)
+	if len(ro) != 2 {
+		t.Fatalf("expected exactly 2 ro-binds into container, got %v", ro)
+	}
+	if ro[0] != [2]string{ledger, ledger} && ro[1] != [2]string{ledger, ledger} {
+		t.Errorf("ledger ro-bind missing from %v", ro)
+	}
+	if ro[0] != [2]string{policyReal, policyPath} && ro[1] != [2]string{policyReal, policyPath} {
+		t.Errorf("policy ro-bind (%s -> %s) missing from %v", policyReal, policyPath, ro)
+	}
+}
+
+func TestBuildArgsLedgerFromNestedCwd(t *testing.T) {
+	container, worktree, policyReal := setupLedgerContainer(t)
+	nested := filepath.Join(worktree, "a", "b", "deep")
+	mustMkdirAll(t, nested)
+
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: nested})
+	ledger := filepath.Join(container, ".worktrees.json")
+	policyPath := filepath.Join(container, ".wt", "ai-policy.md")
+
+	cwdIdx := seqIndex(got, []string{"--bind", nested, nested})
+	ledgerIdx := seqIndex(got, []string{"--ro-bind", ledger, ledger})
+	policyIdx := seqIndex(got, []string{"--ro-bind", policyReal, policyPath})
+	if cwdIdx < 0 {
+		t.Fatalf("missing nested cwd bind: %v", got)
+	}
+	if ledgerIdx < 0 || policyIdx < 0 {
+		t.Fatalf("ledger/policy ro-binds missing from nested cwd: %v", got)
+	}
+	if ledgerIdx <= cwdIdx || policyIdx <= cwdIdx {
+		t.Errorf("ledger/policy ro-binds must come after nested cwd bind (cwd=%d ledger=%d policy=%d)", cwdIdx, ledgerIdx, policyIdx)
+	}
+	ro := roBindsInto(got, container)
+	if len(ro) != 2 {
+		t.Errorf("expected exactly 2 ro-binds into container, got %v", ro)
+	}
+}
+
+func TestBuildArgsLedgerWithoutPolicy(t *testing.T) {
+	container := t.TempDir()
+	worktree := filepath.Join(container, "feat")
+	mustMkdirAll(t, worktree)
+	ledger := filepath.Join(container, ".worktrees.json")
+	mustWriteFile(t, ledger, "{}\n")
+
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	if !containsSeq(got, []string{"--ro-bind", ledger, ledger}) {
+		t.Errorf("ledger ro-bind missing: %v", got)
+	}
+	ro := roBindsInto(got, container)
+	if len(ro) != 1 || ro[0] != [2]string{ledger, ledger} {
+		t.Errorf("expected only the ledger ro-bind, got %v", ro)
+	}
+	if strings.Contains(strings.Join(got, "\n"), "ai-policy.md") {
+		t.Errorf("policy path must not appear when policy does not exist: %v", got)
+	}
+}
+
+func TestBuildArgsNoLedgerAddsNothing(t *testing.T) {
+	container := t.TempDir()
+	worktree := filepath.Join(container, "feat")
+	mustMkdirAll(t, worktree)
+	// A policy alone (without a ledger) must not be exposed either.
+	mustMkdirAll(t, filepath.Join(container, ".wt"))
+	mustWriteFile(t, filepath.Join(container, ".wt", "ai-policy.md"), "policy\n")
+
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	if ro := roBindsInto(got, container); len(ro) != 0 {
+		t.Errorf("no ledger means no extra ro-binds, got %v", ro)
+	}
+	joined := strings.Join(got, "\n")
+	if strings.Contains(joined, ".worktrees.json") {
+		t.Errorf("ledger name must not appear without a ledger: %v", got)
+	}
+	if strings.Contains(joined, "ai-policy.md") {
+		t.Errorf("policy must not be bound without a ledger: %v", got)
+	}
+}
+
+func TestBuildArgsLedgerSearchStopsAtHome(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	cwd := filepath.Join(home, "repo", "wt")
+	mustMkdirAll(t, cwd)
+	mustWriteFile(t, filepath.Join(home, ".worktrees.json"), "{}\n")
+	mustWriteFile(t, filepath.Join(root, ".worktrees.json"), "{}\n")
+
+	got := BuildArgs(Options{Home: home, Cwd: cwd})
+	if ro := roBindsInto(got, home); len(ro) != 0 {
+		t.Errorf("ledger at Home itself must not be exposed, got %v", ro)
+	}
+	joined := strings.Join(got, "\n")
+	if strings.Contains(joined, ".worktrees.json") {
+		t.Errorf("ledger at or above Home must not be exposed: %v", got)
+	}
+
+	atHome := BuildArgs(Options{Home: home, Cwd: home})
+	if strings.Contains(strings.Join(atHome, "\n"), ".worktrees.json") {
+		t.Errorf("cwd=Home must not expose a ledger above Home: %v", atHome)
+	}
+}
+
+func TestBuildArgsLedgerDoesNotExposeSiblings(t *testing.T) {
+	container, worktree, policyReal := setupLedgerContainer(t)
+	sibling := filepath.Join(container, "sibling-wt")
+	mustMkdirAll(t, sibling)
+	mustWriteFile(t, filepath.Join(sibling, "secret.txt"), "sibling\n")
+	otherPolicy := filepath.Join(container, ".wt", "other-policy.md")
+	mustWriteFile(t, otherPolicy, "other\n")
+	notes := filepath.Join(container, ".wt", "notes.txt")
+	mustWriteFile(t, notes, "notes\n")
+
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	joined := strings.Join(got, "\n")
+	for _, forbidden := range []string{sibling, otherPolicy, notes, "secret.txt", "other-policy.md", "notes.txt"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("unexpected exposure of %s in args: %v", forbidden, got)
+		}
+	}
+	ro := roBindsInto(got, container)
+	policyPath := filepath.Join(container, ".wt", "ai-policy.md")
+	ledger := filepath.Join(container, ".worktrees.json")
+	if len(ro) != 2 {
+		t.Errorf("expected only ledger+policy ro-binds, got %v", ro)
+	}
+	for _, b := range ro {
+		if b != [2]string{ledger, ledger} && b != [2]string{policyReal, policyPath} {
+			t.Errorf("unexpected ro-bind into container: %v", b)
+		}
+	}
+}
