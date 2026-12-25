@@ -405,6 +405,17 @@ func roBindsInto(args []string, dir string) [][2]string {
 	return out
 }
 
+// rwBindsInto collects --bind entries whose destination lies under dir.
+func rwBindsInto(args []string, dir string) [][2]string {
+	var out [][2]string
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "--bind" && withinDir(dir, args[i+2]) {
+			out = append(out, [2]string{args[i+1], args[i+2]})
+		}
+	}
+	return out
+}
+
 func setupLedgerContainer(t *testing.T) (container, worktree, policyReal string) {
 	t.Helper()
 	container = t.TempDir()
@@ -445,16 +456,24 @@ func TestBuildArgsWorktreeLedgerIsReadOnly(t *testing.T) {
 	if policyIdx >= 0 && policyIdx <= cwdIdx {
 		t.Errorf("policy ro-bind must come after cwd bind (cwd=%d policy=%d)", cwdIdx, policyIdx)
 	}
-	if containsSeq(got, []string{"--bind", ledger, ledger}) {
-		t.Errorf("ledger must not be writable: %v", got)
-	}
-	if containsSeq(got, []string{"--bind", policyPath, policyPath}) {
-		t.Errorf("policy must not be writable: %v", got)
+	for _, bad := range [][]string{
+		{"--bind", ledger, ledger},
+		{"--bind", policyPath, policyPath},
+		{"--bind", policyReal, policyPath},
+		{"--bind", policyReal, policyReal},
+	} {
+		if containsSeq(got, bad) {
+			t.Errorf("expected no writable bind %v: %v", bad, got)
+		}
 	}
 
 	ro := roBindsInto(got, container)
 	if len(ro) != 2 {
 		t.Fatalf("expected exactly 2 ro-binds into container, got %v", ro)
+	}
+	rw := rwBindsInto(got, container)
+	if len(rw) != 1 || rw[0] != [2]string{worktree, worktree} {
+		t.Errorf("expected only the cwd rw bind into container, got %v", rw)
 	}
 	if ro[0] != [2]string{ledger, ledger} && ro[1] != [2]string{ledger, ledger} {
 		t.Errorf("ledger ro-bind missing from %v", ro)
@@ -488,6 +507,10 @@ func TestBuildArgsLedgerFromNestedCwd(t *testing.T) {
 	ro := roBindsInto(got, container)
 	if len(ro) != 2 {
 		t.Errorf("expected exactly 2 ro-binds into container, got %v", ro)
+	}
+	rw := rwBindsInto(got, container)
+	if len(rw) != 1 || rw[0] != [2]string{nested, nested} {
+		t.Errorf("expected only the nested cwd rw bind into container, got %v", rw)
 	}
 }
 
@@ -582,5 +605,77 @@ func TestBuildArgsLedgerDoesNotExposeSiblings(t *testing.T) {
 		if b != [2]string{ledger, ledger} && b != [2]string{policyReal, policyPath} {
 			t.Errorf("unexpected ro-bind into container: %v", b)
 		}
+	}
+}
+
+func TestBuildArgsLedgerUnderHome(t *testing.T) {
+	home := t.TempDir()
+	container := filepath.Join(home, "repo")
+	worktree := filepath.Join(container, "feat")
+	mustMkdirAll(t, worktree)
+	ledger := filepath.Join(container, ".worktrees.json")
+	mustWriteFile(t, ledger, "{}\n")
+	policyReal := filepath.Join(home, "dotfiles", "ai-policy.md")
+	mustMkdirAll(t, filepath.Dir(policyReal))
+	mustWriteFile(t, policyReal, "policy\n")
+	mustMkdirAll(t, filepath.Join(container, ".wt"))
+	policyPath := filepath.Join(container, ".wt", "ai-policy.md")
+	if err := os.Symlink(policyReal, policyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	got := BuildArgs(Options{Home: home, Cwd: worktree})
+	if !containsSeq(got, []string{"--ro-bind", ledger, ledger}) {
+		t.Errorf("ledger ro-bind missing under Home: %v", got)
+	}
+	if !containsSeq(got, []string{"--ro-bind", policyReal, policyPath}) {
+		t.Errorf("policy ro-bind missing under Home: %v", got)
+	}
+	rw := rwBindsInto(got, container)
+	if len(rw) != 1 || rw[0] != [2]string{worktree, worktree} {
+		t.Errorf("expected only the cwd rw bind into container, got %v", rw)
+	}
+}
+
+func TestBuildArgsLedgerSearchStopsAtHomeSymlink(t *testing.T) {
+	root := t.TempDir()
+	homeReal := filepath.Join(root, "real-home")
+	mustMkdirAll(t, homeReal)
+	homeLink := filepath.Join(root, "home")
+	if err := os.Symlink(homeReal, homeLink); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(homeReal, ".worktrees.json"), "{}\n")
+	cwd := filepath.Join(homeReal, "repo", "wt")
+	mustMkdirAll(t, cwd)
+
+	// Home given as symlink, cwd via the real path.
+	got := BuildArgs(Options{Home: homeLink, Cwd: cwd})
+	if strings.Contains(strings.Join(got, "\n"), ".worktrees.json") {
+		t.Errorf("ledger at symlinked Home must not be exposed: %v", got)
+	}
+	// Home given as real path, cwd via the symlinked path.
+	cwdViaLink := filepath.Join(homeLink, "repo", "wt")
+	got2 := BuildArgs(Options{Home: homeReal, Cwd: cwdViaLink})
+	if strings.Contains(strings.Join(got2, "\n"), ".worktrees.json") {
+		t.Errorf("ledger at Home via symlink path must not be exposed: %v", got2)
+	}
+}
+
+func TestBuildArgsLedgerSearchStopsAtWorldWritableDir(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, "shared")
+	mustMkdirAll(t, shared)
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	ledger := filepath.Join(shared, ".worktrees.json")
+	mustWriteFile(t, ledger, "{}\n")
+	worktree := filepath.Join(shared, "wt")
+	mustMkdirAll(t, worktree)
+
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	if strings.Contains(strings.Join(got, "\n"), ".worktrees.json") {
+		t.Errorf("ledger in a world-writable dir must not be exposed: %v", got)
 	}
 }

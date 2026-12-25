@@ -162,7 +162,8 @@ dotfiles がどこにあっても `EvalSymlinks` で追従する）。cwd の親
 通常ファイル `.worktrees.json` がある worktree の入れ物について、その `.worktrees.json`（台帳）と
 `.wt/ai-policy.md`（方針。symlink なら実体を解決し、入れ物側の `.wt/ai-policy.md` の位置に見せる。
 無ければ足さない）も読み取り専用で見せる。探索は `Home` に着いたらそこで止め（`Home` 自身は調べない）、
-`Home` の外では `/` に着いたら止まる。`.wt` のほかのファイルや入れ物のほかの worktree は見せない。
+`Home` の外では `/` に着いたら止まる。world-writable な共有ディレクトリ（`/tmp` 等）も調べずに止まる。
+`.wt` のほかのファイルや入れ物のほかの worktree は見せない。
 
 読み書き: `~/.gemini`（認証・conversations・brain・slot ファイル）、D-Bus セッションソケット
 （`DBUS_SESSION_BUS_ADDRESS` から解決。agy の OAuth トークンは Secret Service 経由で保存されており、

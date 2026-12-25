@@ -257,7 +257,7 @@ func worktreeLedgerROBinds(cwd, home string) [][2]string {
 	cwd = filepath.Clean(cwd)
 	if home != "" {
 		home = filepath.Clean(home)
-		if cwd == home {
+		if sameDir(cwd, home) {
 			return nil
 		}
 	}
@@ -286,14 +286,19 @@ func worktreeLedgerROBinds(cwd, home string) [][2]string {
 
 // findWorktreeContainer walks upward from cwd's parent looking for the first
 // directory holding a regular .worktrees.json file. It stops before examining
-// Home, and stops at the filesystem root for cwds outside Home.
+// Home (comparing by identity so a symlinked Home is still recognized), stops
+// at world-writable directories (e.g. /tmp) so shared locations cannot inject a
+// ledger, and stops at the filesystem root for cwds outside Home.
 func findWorktreeContainer(cwd, home string) string {
 	dir := filepath.Dir(cwd)
 	for {
 		if dir == string(filepath.Separator) {
 			return ""
 		}
-		if home != "" && dir == home {
+		if home != "" && sameDir(dir, home) {
+			return ""
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() && info.Mode().Perm()&0o002 != 0 {
 			return ""
 		}
 		info, err := os.Lstat(filepath.Join(dir, ".worktrees.json"))
@@ -306,6 +311,17 @@ func findWorktreeContainer(cwd, home string) string {
 		}
 		dir = parent
 	}
+}
+
+// sameDir reports whether a and b refer to the same directory, resolving
+// symlinks via os.SameFile so a symlinked Home still matches its real path.
+func sameDir(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	return aerr == nil && berr == nil && os.SameFile(ai, bi)
 }
 
 // resolveGitWorktreeBinds returns the extra rw binds a git worktree cwd needs
