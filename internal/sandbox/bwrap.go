@@ -28,11 +28,22 @@ const GHTokenSecretPath = "/tmp/.agy-run-gh-token"
 // gitdir/commondir, ~/.gemini/config symlink targets).
 type Options struct {
 	Home          string // os.UserHomeDir()
-	Cwd           string // working directory to sandbox into (rw bind + --chdir)
+	Cwd           string // working directory to sandbox into (ro-bind unless Dangerous, + --chdir)
 	XDGRuntimeDir string // XDG_RUNTIME_DIR to export inside the sandbox
 	DBusAddress   string // DBUS_SESSION_BUS_ADDRESS ("" = not forwarded/bound)
-	PathEnv       string // PATH to forward (--setenv PATH)
-	ProxyAddr     string // "http://127.0.0.1:<port>" — set on all 4 proxy env vars
+	// DBusProxySocket, when non-empty, is the only D-Bus socket exposed to the
+	// sandbox (a filtered xdg-dbus-proxy socket listening on a private 0700
+	// directory). BuildArgs binds this instead of the original socket extracted
+	// from DBusAddress and sets DBUS_SESSION_BUS_ADDRESS to unix:path=<proxy>.
+	// The original socket path must never reach bwrap's argv in this mode.
+	DBusProxySocket string
+	// Dangerous mirrors -d (--dangerously-skip-permissions): when true cwd and
+	// worktree gitdir/commondir are writable (--bind); when false (default) they
+	// are read-only (--ro-bind), with only a real .unit/local directory overlaid
+	// writable so cw can keep recording conversations.
+	Dangerous bool
+	PathEnv   string // PATH to forward (--setenv PATH)
+	ProxyAddr string // "http://127.0.0.1:<port>" — set on all 4 proxy env vars
 	// GHTokenFD is the fd number (as seen by the child bwrap process, e.g. 3
 	// for exec.Cmd.ExtraFiles[0]) of a pipe whose contents are the GH_TOKEN
 	// value; 0 means no token is forwarded. BuildArgs never sees the token's
@@ -57,8 +68,9 @@ type Options struct {
 //	--ro-bind ~/.local ~/.local            (agy / agy-run binaries)
 //	--bind ~/.gemini ~/.gemini              (auth / conversations / brain / slots, rw required)
 //	--ro-bind <resolved symlink targets under ~/.gemini/config>
-//	--bind <D-Bus session socket>            (Secret Service auth, rw required)
-//	--bind <cwd> <cwd> [+ git-worktree gitdir/commondir] --chdir <cwd>
+//	--bind <D-Bus socket>                    (filtered proxy socket, or full session socket with DBusProxySocket=="")
+//	--ro-bind <cwd> <cwd> (or --bind with Dangerous) [+ git-worktree gitdir/commondir same mode] --chdir <cwd>
+//	[--bind <cwd>/.unit/local <cwd>/.unit/local, only when !Dangerous and real dirs]
 //	--clearenv --setenv HOME/PATH/XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS
 //	--setenv HTTPS_PROXY/HTTP_PROXY/https_proxy/http_proxy <ProxyAddr>
 //	--setenv TERM dumb
@@ -118,14 +130,25 @@ func BuildArgs(opt Options) []string {
 		}
 	}
 
-	if sock := dbusSocketPath(opt.DBusAddress); sock != "" {
+	if opt.DBusProxySocket != "" {
+		add("--bind", opt.DBusProxySocket, opt.DBusProxySocket)
+	} else if sock := dbusSocketPath(opt.DBusAddress); sock != "" {
 		add("--bind", sock, sock)
 	}
 
 	if opt.Cwd != "" {
-		add("--bind", opt.Cwd, opt.Cwd)
+		cwdFlag := "--ro-bind"
+		if opt.Dangerous {
+			cwdFlag = "--bind"
+		}
+		add(cwdFlag, opt.Cwd, opt.Cwd)
 		for _, b := range resolveGitWorktreeBinds(opt.Cwd) {
-			add("--bind", b, b)
+			add(cwdFlag, b, b)
+		}
+		if !opt.Dangerous {
+			if local := unitLocalDir(opt.Cwd); local != "" {
+				add("--bind", local, local)
+			}
 		}
 		for _, b := range worktreeLedgerROBinds(opt.Cwd, opt.Home) {
 			add("--ro-bind", b[0], b[1])
@@ -171,7 +194,11 @@ func BuildArgs(opt Options) []string {
 	setenv("HOME", opt.Home)
 	setenv("PATH", opt.PathEnv)
 	setenv("XDG_RUNTIME_DIR", opt.XDGRuntimeDir)
-	setenv("DBUS_SESSION_BUS_ADDRESS", opt.DBusAddress)
+	dbusEnv := opt.DBusAddress
+	if opt.DBusProxySocket != "" {
+		dbusEnv = "unix:path=" + opt.DBusProxySocket
+	}
+	setenv("DBUS_SESSION_BUS_ADDRESS", dbusEnv)
 	setenv("HTTPS_PROXY", opt.ProxyAddr)
 	setenv("HTTP_PROXY", opt.ProxyAddr)
 	setenv("https_proxy", opt.ProxyAddr)
@@ -390,6 +417,23 @@ func resolveGitWorktreeBinds(cwd string) []string {
 		}
 	}
 	return binds
+}
+
+// unitLocalDir returns <cwd>/.unit/local only when both .unit and .unit/local
+// are real directories (not symlinks). It is the one writable exception under
+// a read-only cwd, used by cw to keep conversation records.
+func unitLocalDir(cwd string) string {
+	unit := filepath.Join(cwd, ".unit")
+	ui, err := os.Lstat(unit)
+	if err != nil || ui.Mode()&os.ModeSymlink != 0 || !ui.IsDir() {
+		return ""
+	}
+	local := filepath.Join(unit, "local")
+	li, err := os.Lstat(local)
+	if err != nil || li.Mode()&os.ModeSymlink != 0 || !li.IsDir() {
+		return ""
+	}
+	return local
 }
 
 // withinDir reports whether target is base itself or lies under it.

@@ -59,6 +59,7 @@ func TestBuildArgsHomeCwdEnvTail(t *testing.T) {
 	got := BuildArgs(Options{
 		Home:          home,
 		Cwd:           cwd,
+		Dangerous:     true,
 		XDGRuntimeDir: "/run/user/1000",
 		DBusAddress:   "unix:path=/run/user/1000/bus,guid=abc",
 		PathEnv:       "/usr/bin:/bin",
@@ -172,7 +173,7 @@ func TestBuildArgsGitWorktreeBindsGitdirAndCommondir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree, Dangerous: true})
 
 	if !containsSeq(got, []string{"--bind", worktree, worktree}) {
 		t.Errorf("missing cwd bind\nargs: %v", got)
@@ -203,7 +204,7 @@ func TestBuildArgsGitWorktreeOutsideContainerNotBound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree, Dangerous: true})
 	if containsSeq(got, []string{"--bind", gitdir, gitdir}) {
 		t.Errorf("did not expect gitdir outside container to be bound\nargs: %v", got)
 	}
@@ -433,7 +434,7 @@ func setupLedgerContainer(t *testing.T) (container, worktree, policyReal string)
 
 func TestBuildArgsWorktreeLedgerIsReadOnly(t *testing.T) {
 	container, worktree, policyReal := setupLedgerContainer(t)
-	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree, Dangerous: true})
 
 	ledger := filepath.Join(container, ".worktrees.json")
 	policyPath := filepath.Join(container, ".wt", "ai-policy.md")
@@ -488,7 +489,7 @@ func TestBuildArgsLedgerFromNestedCwd(t *testing.T) {
 	nested := filepath.Join(worktree, "a", "b", "deep")
 	mustMkdirAll(t, nested)
 
-	got := BuildArgs(Options{Home: t.TempDir(), Cwd: nested})
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: nested, Dangerous: true})
 	ledger := filepath.Join(container, ".worktrees.json")
 	policyPath := filepath.Join(container, ".wt", "ai-policy.md")
 
@@ -521,7 +522,7 @@ func TestBuildArgsLedgerWithoutPolicy(t *testing.T) {
 	ledger := filepath.Join(container, ".worktrees.json")
 	mustWriteFile(t, ledger, "{}\n")
 
-	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree, Dangerous: true})
 	if !containsSeq(got, []string{"--ro-bind", ledger, ledger}) {
 		t.Errorf("ledger ro-bind missing: %v", got)
 	}
@@ -542,7 +543,7 @@ func TestBuildArgsNoLedgerAddsNothing(t *testing.T) {
 	mustMkdirAll(t, filepath.Join(container, ".wt"))
 	mustWriteFile(t, filepath.Join(container, ".wt", "ai-policy.md"), "policy\n")
 
-	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree, Dangerous: true})
 	if ro := roBindsInto(got, container); len(ro) != 0 {
 		t.Errorf("no ledger means no extra ro-binds, got %v", ro)
 	}
@@ -563,7 +564,7 @@ func TestBuildArgsLedgerSearchStopsAtHome(t *testing.T) {
 	mustWriteFile(t, filepath.Join(home, ".worktrees.json"), "{}\n")
 	mustWriteFile(t, filepath.Join(root, ".worktrees.json"), "{}\n")
 
-	got := BuildArgs(Options{Home: home, Cwd: cwd})
+	got := BuildArgs(Options{Home: home, Cwd: cwd, Dangerous: true})
 	if ro := roBindsInto(got, home); len(ro) != 0 {
 		t.Errorf("ledger at Home itself must not be exposed, got %v", ro)
 	}
@@ -572,7 +573,7 @@ func TestBuildArgsLedgerSearchStopsAtHome(t *testing.T) {
 		t.Errorf("ledger at or above Home must not be exposed: %v", got)
 	}
 
-	atHome := BuildArgs(Options{Home: home, Cwd: home})
+	atHome := BuildArgs(Options{Home: home, Cwd: home, Dangerous: true})
 	if strings.Contains(strings.Join(atHome, "\n"), ".worktrees.json") {
 		t.Errorf("cwd=Home must not expose a ledger above Home: %v", atHome)
 	}
@@ -588,7 +589,7 @@ func TestBuildArgsLedgerDoesNotExposeSiblings(t *testing.T) {
 	notes := filepath.Join(container, ".wt", "notes.txt")
 	mustWriteFile(t, notes, "notes\n")
 
-	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree})
+	got := BuildArgs(Options{Home: t.TempDir(), Cwd: worktree, Dangerous: true})
 	joined := strings.Join(got, "\n")
 	for _, forbidden := range []string{sibling, otherPolicy, notes, "secret.txt", "other-policy.md", "notes.txt"} {
 		if strings.Contains(joined, forbidden) {
@@ -624,7 +625,7 @@ func TestBuildArgsLedgerUnderHome(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := BuildArgs(Options{Home: home, Cwd: worktree})
+	got := BuildArgs(Options{Home: home, Cwd: worktree, Dangerous: true})
 	if !containsSeq(got, []string{"--ro-bind", ledger, ledger}) {
 		t.Errorf("ledger ro-bind missing under Home: %v", got)
 	}
