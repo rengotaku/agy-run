@@ -29,9 +29,10 @@ type LogEntry struct {
 	Error     string  `json:"error,omitempty"`
 }
 
-// Proxy is a CONNECT-tunnel + plain-HTTP forward proxy that only records what
-// passed through — it never inspects payloads and never refuses a request on
-// policy grounds. A dial failure is still logged (with the error field set)
+// Proxy is a CONNECT-tunnel + plain-HTTP forward proxy that records what
+// passed through. It never inspects payloads. When a policy is set it refuses
+// targets on the host or a local/private network with 403 (issue #71); every
+// other target is allowed. A dial failure is still logged (with the error field set)
 // and reported to the client as a normal gateway error; it never blocks or
 // crashes the sandboxed process. Proxy is safe for concurrent connections:
 // every log line is written under a mutex as a single io.Writer.Write call so

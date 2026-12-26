@@ -523,8 +523,8 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 	spawnArgv := agyArgv
 
 	// Sandbox mode (default ON; --no-sandbox / AGY_RUN_SANDBOX=0 to opt out):
-	// run agy under bwrap and log every HTTP(S) connection it makes (never
-	// blocking/filtering — see internal/sandbox and README). When bwrap is not
+	// run agy under bwrap and log every HTTP(S) connection it makes
+	// (only host/local-network targets are refused — see internal/sandbox). When bwrap is not
 	// on PATH, degrade to a plain (unsandboxed) run rather than hard-failing —
 	// this must never block a run, so the caller sees a warning instead of an
 	// error (issue #15).

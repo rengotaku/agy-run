@@ -74,7 +74,7 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
         sandbox（bwrap でファイルシステム・ネットワークを隔離した中で agy を実行し、全 HTTP(S)
         通信を ~/.gemini/antigravity-cli/log/net-access.jsonl に記録）は既定 ON。
         隔離環境からは同じ PC の localhost・私設/LAN の機器へ直接届かず、外への通信は
-        agy-run の中継を通る。中継は落ちる相手への HTTP 要求に 403 を返し blocked_local を記録する。
+        agy-run の中継を通る。中継は、断る相手への HTTP 要求に 403 を返し blocked_local を記録する。
         --no-sandbox または AGY_RUN_SANDBOX=0 で無効化（優先順位: フラグ > env > 既定ON）。
         AGY_RUN_SANDBOX_NET=host のときだけホストとネットワークを共有し、warnings に 1 件出す。
         それ以外の値は起動せず exit 2 (reason: invalid_sandbox_net)。
@@ -131,7 +131,7 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
                              host のとき warnings に 1 件。他の値は exit 2 invalid_sandbox_net）
     AGY_RUN_SANDBOX_ALLOW_LOCAL 隔離環境から届くよう許可するコンマ区切りの
                              ポート / ホスト:ポート / [IPv6]:ポート（例: 8080,printer.lan:80,[fd00::1]:80）。
-                             読めない値は exit 2 invalid_allow_local）
+                             読めない値は exit 2 invalid_allow_local
     AGY_RUN_SANDBOX_DBUS  既定では xdg-dbus-proxy を起動し、org.freedesktop.secrets だけに絞った
                              中継ソケットを sandbox に見せる（元のセッションソケットは見せない）。
                              中継は 0700 の新規一時ディレクトリにソケットを作り、終了時に必ず片付ける。

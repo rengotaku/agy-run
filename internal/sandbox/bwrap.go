@@ -1,7 +1,7 @@
-// Package sandbox implements bwrap (bubblewrap) filesystem isolation for a
-// sandboxed agy run, plus a logging-only forward proxy (netlog.go) that
-// records every HTTP(S) connection made through it without ever blocking or
-// filtering (see the accompanying "sandbox" section in README.md and issue
+// Package sandbox implements bwrap (bubblewrap) filesystem and network
+// isolation for a sandboxed agy run, plus a forward proxy (netlog.go) that
+// records every HTTP(S) connection and refuses only targets on the host or a
+// local/private network (see the accompanying "sandbox" section in README.md and issue
 // #11 for the PoC this codifies).
 package sandbox
 
