@@ -25,9 +25,12 @@ type TargetPolicy struct {
 	LocalAddrs func() (LocalAddresses, error)
 }
 
-// DialDecision is the outcome of resolving and judging one target.
+// DialDecision is the outcome of resolving and judging one target. DialAddrs
+// lists every allowed resolved address in resolver order (DialAddr is the
+// first of them), so the proxy can fall back when the first dial fails.
 type DialDecision struct {
 	DialAddr      string
+	DialAddrs     []string
 	Blocked       bool
 	BlockedIP     string
 	BlockedTarget string
@@ -139,26 +142,37 @@ func (pol *TargetPolicy) Decide(ctx context.Context, host string, port int) (Dia
 		return dec, fmt.Errorf("no addresses for %s", host)
 	}
 
+	toDialAddrs := func(list []net.IP) []string {
+		out := make([]string, 0, len(list))
+		for _, ip := range list {
+			out = append(out, net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)))
+		}
+		return out
+	}
 	if allowExactHost(pol.Allow, host, port) {
-		dec.DialAddr = net.JoinHostPort(ips[0].String(), fmt.Sprintf("%d", port))
+		dec.DialAddrs = toDialAddrs(ips)
+		dec.DialAddr = dec.DialAddrs[0]
 		return dec, nil
 	}
 
+	var allowed []string
 	var firstBlockedIP, firstBlockedReason string
+	portAllowed := ruleAllowsPort(pol.Allow, port)
 	for _, ip := range ips {
 		judged, reason := judgeBlocked(ip, local)
-		if ruleAllowsPort(pol.Allow, port) && (isLoopbackIP(judged) || isOwnAddress(judged, local.IPs)) {
-			dec.DialAddr = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
-			return dec, nil
-		}
-		if reason == "" {
-			dec.DialAddr = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
-			return dec, nil
+		if (portAllowed && (isLoopbackIP(judged) || isOwnAddress(judged, local.IPs))) || reason == "" {
+			allowed = append(allowed, net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)))
+			continue
 		}
 		if firstBlockedIP == "" {
 			firstBlockedIP = judged.String()
 			firstBlockedReason = reason
 		}
+	}
+	if len(allowed) > 0 {
+		dec.DialAddrs = allowed
+		dec.DialAddr = allowed[0]
+		return dec, nil
 	}
 	dec.Blocked = true
 	dec.BlockedIP = firstBlockedIP

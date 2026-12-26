@@ -102,20 +102,21 @@ func runBridge(args []string) int {
 		return 1
 	}
 
-	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "agy-run net-bridge: listen proxy port: %v\n", err)
-		return 1
-	}
 	var listeners []net.Listener
-	listeners = append(listeners, proxyLn)
 	cleanupListeners := func() {
 		for _, ln := range listeners {
 			_ = ln.Close()
 		}
 	}
+	type allowedListener struct {
+		ln     net.Listener
+		target string
+	}
+	var allowedListeners []allowedListener
 
 	if cfg.mode == "isolated" {
+		// Bind allowed ports before the ephemeral proxy port so the kernel
+		// cannot hand the same port to the proxy listener.
 		for _, port := range AllowLocalPorts(rules) {
 			ln, lerr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 			if lerr != nil {
@@ -124,8 +125,21 @@ func runBridge(args []string) int {
 				return 1
 			}
 			listeners = append(listeners, ln)
-			go serveTunnelViaConnect(ln, cfg.socketPath, fmt.Sprintf("127.0.0.1:%d", port))
+			allowedListeners = append(allowedListeners, allowedListener{
+				ln:     ln,
+				target: fmt.Sprintf("127.0.0.1:%d", port),
+			})
 		}
+	}
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		cleanupListeners()
+		fmt.Fprintf(os.Stderr, "agy-run net-bridge: listen proxy port: %v\n", err)
+		return 1
+	}
+	listeners = append(listeners, proxyLn)
+	for _, al := range allowedListeners {
+		go serveTunnelViaConnect(al.ln, cfg.socketPath, al.target)
 	}
 	go serveRawTunnel(proxyLn, cfg.socketPath)
 
@@ -147,12 +161,15 @@ func runBridge(args []string) int {
 	}
 	done := make(chan struct{})
 	go func() {
-		select {
-		case sig := <-sigCh:
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(sig)
+		for {
+			select {
+			case sig := <-sigCh:
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
+				}
+			case <-done:
+				return
 			}
-		case <-done:
 		}
 	}()
 	waitErr := cmd.Wait()
@@ -171,7 +188,6 @@ func bridgeChildEnv(proxyURL, mode string) []string {
 		"NO_PROXY":           true,
 		"no_proxy":           true,
 		"NODE_USE_ENV_PROXY": true,
-		BridgeEnableEnv:      true,
 	}
 	var env []string
 	for _, kv := range os.Environ() {

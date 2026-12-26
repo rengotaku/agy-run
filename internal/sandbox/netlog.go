@@ -263,20 +263,42 @@ func writeHTTPError(c net.Conn, status, body string) {
 }
 
 // decideDial applies the local-network policy (if any) and returns the
-// numeric address to dial. The second result is non-nil when the target was
-// blocked and an HTTP 403 must be returned.
-func (p *Proxy) decideDial(host string, port int, fallbackTarget string) (string, *blockedTarget, error) {
+// numeric addresses to dial in order. The second result is non-nil when the
+// target was blocked and an HTTP 403 must be returned.
+func (p *Proxy) decideDial(host string, port int, fallbackTarget string) ([]string, *blockedTarget, error) {
 	if p.policy == nil {
-		return fallbackTarget, nil, nil
+		return []string{fallbackTarget}, nil, nil
 	}
 	dec, err := p.policy.Decide(p.dialCtx, host, port)
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	if dec.Blocked {
-		return "", &blockedTarget{Target: dec.BlockedTarget, IP: dec.BlockedIP, Reason: dec.Reason}, nil
+		return nil, &blockedTarget{Target: dec.BlockedTarget, IP: dec.BlockedIP, Reason: dec.Reason}, nil
 	}
-	return dec.DialAddr, nil, nil
+	if len(dec.DialAddrs) > 0 {
+		return dec.DialAddrs, nil, nil
+	}
+	if dec.DialAddr != "" {
+		return []string{dec.DialAddr}, nil, nil
+	}
+	return nil, nil, fmt.Errorf("no dial address for %s", host)
+}
+
+// dialAny tries every allowed resolved address in order until one connects.
+func (p *Proxy) dialAny(targets []string) (net.Conn, error) {
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("no dial address")
+	}
+	var lastErr error
+	for _, target := range targets {
+		dst, err := p.dial(target)
+		if err == nil {
+			return dst, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // handleConnect implements the HTTPS tunnel path: dial the target once,
@@ -290,7 +312,7 @@ func (p *Proxy) handleConnect(c net.Conn, br *bufio.Reader, req *http.Request, s
 	}
 	host, port := splitHostPort(target)
 
-	dialTarget, blocked, derr := p.decideDial(host, port, target)
+	dialTargets, blocked, derr := p.decideDial(host, port, target)
 	if blocked != nil {
 		writeHTTPError(c, "403 Forbidden", blocked.body())
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: blocked.logError()}, start)
@@ -301,7 +323,7 @@ func (p *Proxy) handleConnect(c net.Conn, br *bufio.Reader, req *http.Request, s
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: derr.Error()}, start)
 		return
 	}
-	dst, err := p.dial(dialTarget)
+	dst, err := p.dialAny(dialTargets)
 	if err != nil {
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: err.Error()}, start)
@@ -340,7 +362,7 @@ func (p *Proxy) handleForward(c net.Conn, req *http.Request, start time.Time) {
 	target := net.JoinHostPort(host, portStr)
 	_, port := splitHostPort(target)
 
-	dialTarget, blocked, derr := p.decideDial(host, port, target)
+	dialTargets, blocked, derr := p.decideDial(host, port, target)
 	if blocked != nil {
 		writeHTTPError(c, "403 Forbidden", blocked.body())
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: blocked.logError()}, start)
@@ -351,7 +373,7 @@ func (p *Proxy) handleForward(c net.Conn, req *http.Request, start time.Time) {
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: derr.Error()}, start)
 		return
 	}
-	dst, err := p.dial(dialTarget)
+	dst, err := p.dialAny(dialTargets)
 	if err != nil {
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: err.Error()}, start)
@@ -405,12 +427,12 @@ func relay(br *bufio.Reader, c net.Conn, dst net.Conn) (up, down int64) {
 	return
 }
 
-// closeWrite half-closes the write side of a TCP connection so the peer sees
-// EOF without the read side being torn down too. Non-TCP conns are left
-// alone; the caller's deferred Close() still reclaims them.
+// closeWrite half-closes the write side of a TCP or unix connection so the
+// peer sees EOF without the read side being torn down too. Other conns are
+// left alone; the caller's deferred Close() still reclaims them.
 func closeWrite(c net.Conn) {
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
 	}
 }
 

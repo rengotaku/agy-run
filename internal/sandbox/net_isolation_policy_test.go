@@ -294,6 +294,35 @@ func TestNetIsolationNameResolvedOnceAndDialledByAddress(t *testing.T) {
 	})
 }
 
+// 複数の許可済みアドレスが返ったときは、先頭の接続失敗で残りへフォールバックする。
+func TestNetIsolationDialFallsBackAcrossAllowedAddresses(t *testing.T) {
+	p := NewProxy("run-fallback", io.Discard)
+	pol := NewTargetPolicy(nil)
+	pol.Lookup = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("203.0.113.10"), net.ParseIP("203.0.113.11")}, nil
+	}
+	pol.LocalAddrs = func() (LocalAddresses, error) { return LocalAddresses{}, nil }
+	p.SetPolicy(pol)
+	var dialed []string
+	p.dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		return nil, errors.New("dial refused")
+	}
+	sock, err := p.StartUnix()
+	if err != nil {
+		t.Fatalf("StartUnix: %v", err)
+	}
+	defer func() { _ = p.Stop() }()
+	resp := proxyRawRequest(t, sock, "GET http://multi.example:80/ HTTP/1.1\r\nHost: multi.example:80\r\nConnection: close\r\n\r\n")
+	if !strings.Contains(resp, "502") {
+		t.Errorf("response = %q, want 502", resp)
+	}
+	want := []string{"203.0.113.10:80", "203.0.113.11:80"}
+	if strings.Join(dialed, ",") != strings.Join(want, ",") {
+		t.Errorf("dialed = %v, want %v", dialed, want)
+	}
+}
+
 // T7: 許可の読み取りの正しい例と読めない値。
 func TestNetIsolationAllowLocalParsing(t *testing.T) {
 	t.Run("valid values", func(t *testing.T) {
