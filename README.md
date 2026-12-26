@@ -132,12 +132,74 @@ agy は起動 cwd を無視し、`trustedWorkspaces`（`~/.gemini/antigravity-cl
 
 ## サンドボックス (`--sandbox` / `--no-sandbox`)
 
-sandbox は **既定 ON**。agy を [bwrap](https://github.com/containers/bubblewrap) でファイルシステム
-隔離した中で実行し、実行中の **全 HTTP(S) 通信** を単一の JSONL ストリームへ記録する。
-通信の allowlist / 遮断は一切行わない（記録専用）。
+sandbox は **既定 ON**。agy を [bwrap](https://github.com/containers/bubblewrap) でファイルシステムと
+ネットワークを隔離した中で実行し、実行中の **全 HTTP(S) 通信** を単一の JSONL ストリームへ記録する。
+隔離環境は専用のネットワーク名前空間に閉じ込め、外への通信は agy-run の中継（unix ソケット）と
+隔離環境内の橋渡しだけを通す。インターネットへの通信は今までどおり通るが、同じ PC（コンテナを
+含む）の `localhost`・自身のインターフェースとそのサブネット・私設ネットワーク・リンクローカル・
+マルチキャスト宛ては、中継が **HTTP 403** で断る（`net-access.jsonl` に `error` が `blocked_local`
+で始まる行を残す）。拒否の本文には断った相手と `AGY_RUN_SANDBOX_ALLOW_LOCAL` の指定例を書く。
 
 opt-out は `--no-sandbox` または `AGY_RUN_SANDBOX=0`（`false` も可）。優先順位は
 **フラグ（`--sandbox`/`--no-sandbox`） > `AGY_RUN_SANDBOX` env > 既定(ON)**。
+
+### ネットワーク隔離と許可（`AGY_RUN_SANDBOX_NET` / `AGY_RUN_SANDBOX_ALLOW_LOCAL`）
+
+- **既定（隔離）**: `bwrap` に `--share-net` を渡さず、専用ネットワークで動かす。中継 `Proxy` は
+  TCP ではなく `0700` の一時ディレクトリ内の unix ソケットで待ち受け、そのソケットだけを sandbox に
+  bind する。agy-run 自身の実行ファイルを `/tmp/.agy-run-net-bridge` に読み取り専用で見せ、隠し
+  サブコマンドの橋渡しとして起動する。橋渡しは隔離環境の `127.0.0.1` の空きポートで待ち受けて
+  unix ソケットへ流し、`HTTP_PROXY` / `HTTPS_PROXY` / `http_proxy` / `https_proxy` をそのポートに、
+  `NO_PROXY` / `no_proxy` を `localhost,127.0.0.1,::1`、`NODE_USE_ENV_PROXY` を `1` に設定してから
+  agy を子として起動する（Node の `fetch` は `NODE_USE_ENV_PROXY` が無いと中継を使わない）。
+  橋渡しは標準入出力と終了コード（シグナルなら 128+番号）をそのまま返し、起動できなければ agy を
+  起動せずに失敗する。隠しサブコマンドは `-h` に載せず、隔離環境の外で直接呼ばれたら exit 2。
+- **判定**: 名前を解決したあとのアドレスで判定し、判定したアドレスそのものへつなぐ（名前を 2 回
+  引かない）。ループバック、未指定（`0.0.0.0/8`・`::`）、RFC 1918・`fc00::/7` の私設、
+  `100.64.0.0/10`、リンクローカル、マルチキャスト、この PC のインターフェースのアドレスとその
+  同じサブネット宛てを断る。IPv4 を埋め込んだ IPv6（`::ffff:0:0/96`・`64:ff9b::/96`）は中の IPv4
+  で判定する。複数アドレスが返ったときは断るものを除いて残りにつなぎ、1 つも残らなければ断る。
+  インターフェースの一覧を取れないときはつながずに断る。
+- **許可（`AGY_RUN_SANDBOX_ALLOW_LOCAL`）**: コンマ区切り。前後の空白と空の要素は無視する。
+  - `8080`: この PC のポート許可。隔離環境の `127.0.0.1:8080` でも橋渡しが待ち受け、中継を通して
+    PC の `127.0.0.1:8080` へ流す。中継への要求としてはループバックとこの PC 自身のアドレスの
+    8080 番だけを通す。
+  - `printer.lan:80`・`192.168.1.5:80`・`[fd00::1]:80`: 要求された名前（大文字小文字は問わない）か
+    アドレスと、ポートが一致したときだけ通す。
+  - 読めない値（ポートが 1〜65535 でない・空のホスト・URL・`*` など）は起動せず exit 2
+    (`invalid_allow_local`、`error.detail` に該当の値)。
+- **`AGY_RUN_SANDBOX_NET=host`**: 今までどおり `--share-net` でホストとネットワークを共有し、
+  `warnings` に 1 件出す。`NO_PROXY` / `no_proxy` / `NODE_USE_ENV_PROXY` は設定しない。
+  `host` と空以外の値は起動せず exit 2 (`invalid_sandbox_net`)。隔離環境の中で自分が立てた
+  サーバーへの `localhost` 接続は、既定の隔離でも今までどおり動く（`NO_PROXY` で中継を迂回）。
+- **使えなくなるもの**: 隔離環境の agy から、同じ PC で動いている開発用サーバー・Jupyter・DB などの
+  `localhost` や LAN 側のサービス（プリンター・ルーター・NAS 等）へは直接届かなくなる。
+  これらを使うときは `AGY_RUN_SANDBOX_ALLOW_LOCAL` で必要なポートや `ホスト:ポート` だけを許可するか、
+  `AGY_RUN_SANDBOX_NET=host` を指定する。利用側から見ると、`-d` を付けた agy が起動済みの開発用
+  サーバーを画面や API で確かめることはできなくなる。
+- **残りの片付け**: 中継ソケットの置き場所（`XDG_RUNTIME_DIR` 優先、だめなら `os.TempDir()`）・
+  `0700` 権限・`lock` の flock・古いディレクトリの片付けは D-Bus の中継と同じ共通処理を使い、
+  ソケットのパスが 107 バイトを超えるときは起動しない。
+
+### 環境変数の表
+
+| 環境変数 | 既定値 | 効果・機能 |
+| --- | --- | --- |
+| `AGY_RUN_MAX_CONCURRENCY` | 3 | 有界並列スロット数。1未満は 1 に補正。 |
+| `AGY_RUN_IDLE_LIMIT` | 600 | アイドル監視の上限秒数（heartbeat 途絶で exit 44）。 |
+| `AGY_RUN_ABS_LIMIT` | 3600 | 絶対壁時計時間上限秒数（超過で exit 124）。 |
+| `AGY_RUN_POLL` | 20 | watchdog のポーリング間隔秒数。1未満は 1 に補正。 |
+| `AGY_RUN_MAX_QUOTA_WAIT` | 14400 | `--wait-quota` 指定時の待機上限秒数。 |
+| `AGY_RUN_TOOL_REPEAT_LIMIT` | 10 | 成果物ツールの同一連続呼び出しによる空転検出の閾値回数。 |
+| `AGY_RUN_SANDBOX` | 1 (ON) | サンドボックスの有効化/無効化。`0` / `false` で無効化。CLIフラグが優先。 |
+| `AGY_RUN_SANDBOX_NET` | (空 = 隔離) | `host` のときだけホストとネットワークを共有（`--share-net`、警告 1 件）。他の値は exit 2 `invalid_sandbox_net`。 |
+| `AGY_RUN_SANDBOX_ALLOW_LOCAL` | (空) | 隔離環境から届くよう許可するコンマ区切りの `ポート` / `ホスト:ポート` / `[IPv6]:ポート`。読めない値は exit 2 `invalid_allow_local`。 |
+| `AGY_RUN_SANDBOX_RO_BINDS` | (空) | sandbox 内に追加する読み取り専用 bind パス一覧（コロン区切り）。 |
+| `AGY_RUN_SANDBOX_RW_BINDS` | (空) | sandbox 内に追加する書き込み可能 bind パス一覧（コロン区切り）。 |
+| `AGY_RUN_SANDBOX_DBUS` | (空) | `full` のときだけ元の D-Bus セッションソケットを bind し警告 1 件。既定は `org.freedesktop.secrets` 限定の中継。 |
+| `AGY_RUN_SANDBOX_NO_DBUS` | (空) | `1` / `true` / `yes` / `on` で D-Bus を渡さず中継も起動しない。 |
+| `AGY_RUN_INDEX_MAX_BYTES` | 10485760 | `index.jsonl` のローテーション閾値バイト数。0 で無効。 |
+| `GH_TOKEN` / `GITHUB_TOKEN` | (空) | ホストの GitHub 認証トークン。sandbox 内へパイプ経由で再注入。 |
 
 ```bash
 agy-run "issue #42 を実装して"                       # 既定でサンドボックス実行
@@ -184,7 +246,8 @@ AGY_RUN_SANDBOX=0 agy-run -W ~/code/myrepo/main -d "調査してほしい内容.
 
 読み取り専用: `/usr`（+ `/bin` `/lib` `/lib64` `/sbin` は symlink かディレクトリのまま複製）、`/etc/ssl`、
 `/etc/resolv.conf` `/etc/hosts` `/etc/passwd` `/etc/group` `/etc/machine-id`（存在すれば）、`~/.local`
-（agy / agy-run 本体）、`~/.gemini/config/*` の **symlink 先の実体パス**（`skills.json` / `rules/` 等。
+（agy / agy-run 本体）、agy-run 自身の実行ファイルを固定パス `/tmp/.agy-run-net-bridge` に見せたもの
+（隠しサブコマンドの橋渡し用）、`~/.gemini/config/*` の **symlink 先の実体パス**（`skills.json` / `rules/` 等。
 dotfiles がどこにあっても `EvalSymlinks` で追従する）、`~/.config/mise/config.toml`（あるときだけ。
 symlink なら実体の通常ファイルを同じ `config.toml` のパスに見せる。通常ファイルでなければ見せず、
 `~/.config` のほかのものは bind しない）、cwd の親から上へたどって最初に見つかった
@@ -199,10 +262,11 @@ symlink なら実体の通常ファイルを同じ `config.toml` のパスに見
 
 読み書き: `~/.gemini`（認証・conversations・brain・slot ファイル）、`-d` ありのときの作業フォルダと
 git worktree の `gitdir` / `commondir`、中継の D-Bus ソケット（既定。上記の `org.freedesktop.secrets`
-限定。`AGY_RUN_SANDBOX_DBUS=full` のときだけ元のソケット）、`-d` なしでも作業フォルダ直下の実体
-`.unit/local` だけ。cwd が git worktree（`.git` がファイル）の場合は、その `gitdir` と `commondir` が
-worktree の親ディレクトリ配下にあるときに限り bind する（symphony 方式。親ディレクトリの外に解決される
-場合は信用せずスキップする）。
+限定。`AGY_RUN_SANDBOX_DBUS=full` のときだけ元のソケット）、ネットワーク中継の unix ソケット
+（`Proxy` が作る一時ディレクトリ内の 1 個だけ。ディレクトリやほかのファイルは bind しない）、
+`-d` なしでも作業フォルダ直下の実体 `.unit/local` だけ。cwd が git worktree（`.git` がファイル）の場合は、
+その `gitdir` と `commondir` が worktree の親ディレクトリ配下にあるときに限り bind する
+（symphony 方式。親ディレクトリの外に解決される場合は信用せずスキップする）。
 
 追加の bind が要るときは `AGY_RUN_SANDBOX_RO_BINDS` / `AGY_RUN_SANDBOX_RW_BINDS`（コロン区切り、
 存在しないパスは黙ってスキップ）で指定する（`RW_BINDS` は最後に重ねる）。
@@ -237,8 +301,9 @@ GH_TOKEN が無い（未設定）場合はこのラッパーを挟まず、従�
 ### 記録の制限
 
 - **プロキシ env を無視する通信は記録に載らない**（生 UDP・QUIC・env を読まないプロセス等）。
-  そうした通信も **遮断はしない**（要件どおり無制限）ため、完全な捕捉が必要な場合は
-  `--unshare-net` + パケットキャプチャ方式への発展が別途必要（本実装は不採用）。
+  既定の隔離では専用ネットワークに閉じ込めているため、中継を通らない外部通信は届かない
+  （`AGY_RUN_SANDBOX_NET=host` でホストと共有したときだけ、こうした通信が記録されずに届く）。
+  完全な捕捉が必要な場合はパケットキャプチャ方式への発展が別途必要（本実装は不採用）。
 - **D-Bus は既定で `org.freedesktop.secrets` だけに絞る**。`xdg-dbus-proxy` が無い・起動できない
   環境で元のセッションソケットを渡したいときだけ `AGY_RUN_SANDBOX_DBUS=full` を明示する
   （`systemd-run --user` 等で隔離外へ出られる経路が開くため、`warnings` に 1 件出る）。

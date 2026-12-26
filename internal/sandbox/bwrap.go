@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/rengotaku/agy-run/internal/netbridge"
 )
 
 // GHTokenSecretPath is the fixed destination bwrap writes the GH_TOKEN value
@@ -55,6 +57,15 @@ type Options struct {
 	GHTokenFD    int
 	ExtraROBinds []string
 	ExtraRWBinds []string
+	// ShareNet mirrors AGY_RUN_SANDBOX_NET=host: bwrap gets --share-net and
+	// shares the host network namespace instead of isolating it.
+	ShareNet bool
+	// SelfExe is agy-run's own executable path, ro-bound at the fixed
+	// netbridge.NetBridgePath so the hidden bridge subcommand can run inside.
+	SelfExe string
+	// NetBridgeSocket is the host-side unix socket path of Proxy; only this
+	// socket is bind-mounted into the sandbox.
+	NetBridgeSocket string
 }
 
 // BuildArgs assembles the bwrap argv (everything before "-- <agy argv>") from
@@ -79,7 +90,10 @@ func BuildArgs(opt Options) []string {
 	var a []string
 	add := func(s ...string) { a = append(a, s...) }
 
-	add("--unshare-all", "--share-net")
+	add("--unshare-all")
+	if opt.ShareNet {
+		add("--share-net")
+	}
 
 	add("--ro-bind", "/usr", "/usr")
 	for _, ln := range []string{"/bin", "/lib", "/lib64", "/sbin"} {
@@ -175,6 +189,13 @@ func BuildArgs(opt Options) []string {
 		add("--bind", p, p)
 	}
 
+	if opt.SelfExe != "" {
+		add("--ro-bind", opt.SelfExe, netbridge.NetBridgePath)
+	}
+	if opt.NetBridgeSocket != "" {
+		add("--bind", opt.NetBridgeSocket, opt.NetBridgeSocket)
+	}
+
 	if opt.GHTokenFD > 0 {
 		// Writes the pipe's contents (the GH_TOKEN value) to a fresh,
 		// mode-0600 *regular file* at GHTokenSecretPath inside the sandbox's
@@ -217,6 +238,9 @@ func BuildArgs(opt Options) []string {
 	setenv("https_proxy", opt.ProxyAddr)
 	setenv("http_proxy", opt.ProxyAddr)
 	setenv("TERM", "dumb")
+	if opt.SelfExe != "" || opt.NetBridgeSocket != "" {
+		setenv(netbridge.BridgeEnableEnv, "1")
+	}
 
 	return a
 }

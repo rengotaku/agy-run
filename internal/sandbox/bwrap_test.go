@@ -34,7 +34,7 @@ func TestBuildArgsStaticSystemFlags(t *testing.T) {
 	args := BuildArgs(Options{Home: home})
 
 	for _, want := range [][]string{
-		{"--unshare-all", "--share-net"},
+		{"--unshare-all"},
 		{"--ro-bind", "/usr", "/usr"},
 		{"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"},
 		{"--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"},

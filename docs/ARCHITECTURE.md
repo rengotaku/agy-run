@@ -6,9 +6,10 @@
 
 | パッケージ / ファイル | 担当機能 |
 | --- | --- |
-| `main.go` | エントリポイント。CLI引数と環境変数のパース、ヘルプ表示、ホームディレクトリ取得、`runner.Run` の呼び出し、exit code によるプロセス終了の制御。 |
+| `main.go` | エントリポイント。CLI引数と環境変数のパース、ヘルプ表示、ホームディレクトリ取得、`runner.Run` の呼び出し、exit code によるプロセス終了の制御。起動直後に隠しサブコマンド（sandbox 内の橋渡し）を `internal/netbridge` へ振り分ける。 |
 | `internal/authreq` | 非対話 print mode 中に agy が interactive OAuth に遷移したことをログから検出。 |
 | `internal/config` | CLIフラグ（getopts互換）と環境変数の解析、Config構造体の構築、プログラム全体の exit code 定数および各種デフォルト値の定義。 |
+| `internal/netbridge` | `AGY_RUN_SANDBOX_ALLOW_LOCAL` の解析（`AllowRule` と `InvalidAllowLocalError`）と、隔離環境内で動く隠しサブコマンドの橋渡し。`127.0.0.1` の空きポートと許可したポート-only の待ち受けを unix ソケットへ流し、プロキシ環境変数（隔離時は `NO_PROXY` / `no_proxy` / `NODE_USE_ENV_PROXY` も）を設定して agy を子として起動し、標準入出力・終了コード（シグナルは 128+番号）をそのまま返す。固定パス `/tmp/.agy-run-net-bridge` と印の環境変数が無い隔離環境外の直接呼び出しは exit 2。 |
 | `internal/convlog` | ログファイルからの会話ID抽出、`transcript.jsonl` や `settings.json` からの実効モデル解析、成果物ツール呼び出し回数のカウント、新規画像成果物の検出、成果物ツール連続呼び出しによる空転（tool stall）検出。 |
 | `internal/emit` | stdout に出力する単一の JSON オブジェクト (`Result`, `Error`) のエンコードと、stderr への人向け診断メッセージ出力の制御。 |
 | `internal/index` | 実行完了ごとに `index.jsonl` へ 1 行の JSON レコードを追記。ファイル権限 (0600) の強制および容量超過時のローテーション（`.1`, `.2`, `.3`）制御。 |
@@ -16,7 +17,7 @@
 | `internal/ratelimit` | agy ログ内のレート制限/過負荷シグネチャのカウントおよび `Resets in ...` からの再試行待ち時間のパース。 |
 | `internal/runcmd` | agy ログから `CORTEX_STEP_TYPE_RUN_COMMAND` (build/test) ステップの失敗メッセージを検出。 |
 | `internal/runner` | 全体の実行制御。起動元プロセスグループからの切り離し、スロット取得、クールダウン処理、bwrap / netlog の準備、agy プロセスの起動と watchdog 監視、エラー判定と分類、フォールバック/クォータ待機ループ、結果の emit と index 追記の統括。 |
-| `internal/sandbox` | `bwrap` (Bubblewrap) によるファイルシステム隔離引数の構築（`~/.gemini/config` と `~/.config/mise/config.toml` の読み取り専用 bind を含む）、`GH_TOKEN` のパイプ経由注入、`xdg-dbus-proxy` 中継の起動（`XDG_RUNTIME_DIR` 優先の置き場所・`--fd` による自動終了・`lock` の flock による古いディレクトリの片付け）、および HTTP(S) 通信を全記録するローカルフォワードプロキシ (`Proxy`) の提供。 |
+| `internal/sandbox` | `bwrap` (Bubblewrap) によるファイルシステム・ネットワーク隔離引数の構築（`--share-net` は `AGY_RUN_SANDBOX_NET=host` のときだけ、`~/.gemini/config` と `~/.config/mise/config.toml` の読み取り専用 bind、実行ファイルの固定パス ro-bind、中継 unix ソケットの bind を含む）、`GH_TOKEN` のパイプ経由注入、`xdg-dbus-proxy` 中継の起動、および HTTP(S) 通信を全記録するローカルフォワードプロキシ (`Proxy`) の提供。`Proxy` は unix ソケットで待ち受け、`TargetPolicy` で名前解決を 1 回だけ行って判定した IP へ接続し、ローカル・私設・自身のサブネット宛てを HTTP 403（本文に相手と許可例、ログは `blocked_local` 始まり）で断る。socket の置き場所（`XDG_RUNTIME_DIR` 優先・107 バイト上限）・`0700`・`lock` の flock・古いディレクトリの片付けは D-Bus 中継と `proxydir.go` で共通化。D-Bus 中継は `--fd` による自動終了を持つ。 |
 | `internal/slot` | スロットごとの flock ファイル (`.agy-run.slot.N`) による有界並列実行セマフォの制御とロック取得待ち処理。 |
 | `internal/watchdog` | アイドルタイムアウト (`AGY_RUN_IDLE_LIMIT`) と絶対上限タイムアウト (`AGY_RUN_ABS_LIMIT`) による 2 段階のプロセスキルフラグの監視および `Probe` による早期キル判定。 |
 | `internal/workspace` | agy の `settings.json` 内 `trustedWorkspaces` を読み取り、カレントディレクトリが非 trusted で兄弟 worktree が trusted の場合に発生する差分のずれを警告。 |
@@ -36,7 +37,7 @@
 5. スロットロック取得
    `internal/slot` パッケージの `Acquire` が `.agy-run.slot.N` に対する `flock` を取得する。指定時間（`-w` 秒）内に空きスロットを獲得できない場合は `ExitLockTimeout` (4) で終了する。
 6. サンドボックスとプロキシの起動
-   `internal/sandbox` パッケージが `--sandbox` 設定時（既定ON）に `net-access.jsonl` を開き、ローカルプロキシを起動して `bwrap` 引数を生成する。D-Bus は `xdg-dbus-proxy` を `XDG_RUNTIME_DIR` の下（使えない・ソケットのパスが 107 バイトを超えるなら `os.TempDir()`）の `0700` 一時ディレクトリで起動し、パイプの書き込み側を `--fd` で渡して読み込み側を保持する。agy-run が `SIGKILL` 等で落ちても中継は自分で終わり、次回起動時に `lock` の `flock` を取れた古いディレクトリだけを片付ける。準備完了の 1 バイトかソケット作成を待ち、先に中継が終われば待たずに失敗して標準エラーの末尾 500 バイトを `error.detail` に載せる。`bwrap` 引数には `~/.config/mise/config.toml` があればその 1 ファイルだけを読み取り専用で含め、`GH_TOKEN` はパイプ経由でサンドボックス内部へ安全に渡される。
+   `internal/runner` が起動前に `AGY_RUN_SANDBOX_NET`（空か `host` のみ。それ以外は exit 2 `invalid_sandbox_net`）と `AGY_RUN_SANDBOX_ALLOW_LOCAL`（読めない値は exit 2 `invalid_allow_local`）を検証する。`internal/sandbox` パッケージが `--sandbox` 設定時（既定ON）に `net-access.jsonl` を開き、ローカルプロキシ (`Proxy`) を unix ソケットで起動して `bwrap` 引数を生成する。隔離時は `TargetPolicy` を設定し、`bwrap` に `--share-net` を渡さず、実行ファイルを固定パス `/tmp/.agy-run-net-bridge` に読み取り専用で、プロキシの unix ソケットだけを bind する。隔離環境では隠しサブコマンド（橋渡し）が `127.0.0.1` の空きポートで待ち受けてソケットへ流し、プロキシ環境変数と `NO_PROXY` / `no_proxy` / `NODE_USE_ENV_PROXY` を設定して agy を子として起動する。`AGY_RUN_SANDBOX_NET=host` のときは `--share-net` を渡し、`warnings` に 1 件出して `NO_PROXY` 等は設定しない。D-Bus は `xdg-dbus-proxy` を `XDG_RUNTIME_DIR` の下（使えない・ソケットのパスが 107 バイトを超えるなら `os.TempDir()`）の `0700` 一時ディレクトリで起動し、パイプの書き込み側を `--fd` で渡して読み込み側を保持する。agy-run が `SIGKILL` 等で落ちても中継は自分で終わり、次回起動時に `lock` の `flock` を取れた古いディレクトリだけを片付ける（ネットワーク中継の一時ディレクトリも同じ共通処理）。準備完了の 1 バイトかソケット作成を待ち、先に中継が終われば待たずに失敗して標準エラーの末尾 500 バイトを `error.detail` に載せる。`bwrap` 引数には `~/.config/mise/config.toml` があればその 1 ファイルだけを読み取り専用で含め、`GH_TOKEN` はパイプ経由でサンドボックス内部へ安全に渡される。
 7. agy プロセスの起動と監視
    `internal/runner` パッケージが `bwrap`（または直接 `agy`）を起動し、標準出力を一時ファイルにキャプチャする。同時に `internal/watchdog` パッケージの監視ゴルーチンが動作し、ログ・本文・`transcript.jsonl` の更新日時を定期的に判定する。また `Probe` により非対話中の interactive OAuth 遷移（本文 0 バイトかつ一致行あり）を早期検知する。タイムアウトや認証要求の発生時はプロセスグループ全体を SIGKILL で停止する。
 8. 結果の収集とログ解析
@@ -163,8 +164,11 @@
 | `AGY_RUN_MAX_QUOTA_WAIT` | 14400 | `--wait-quota` 指定時の待機上限秒数 (4時間)。 |
 | `AGY_RUN_TOOL_REPEAT_LIMIT` | 10 | 成果物ツールの同一連続呼び出しによる空転検出の閾値回数。 |
 | `AGY_RUN_SANDBOX` | 1 (ON) | サンドボックスの有効化/無効化。`0` または `false` で無効化。CLIフラグ (`--sandbox`/`--no-sandbox`) が優先。 |
+| `AGY_RUN_SANDBOX_NET` | (空) | `host` のときだけ `--share-net` でホストとネットワークを共有し `warnings` に 1 件出す。空は隔離。それ以外は起動せず exit 2 `invalid_sandbox_net`。 |
+| `AGY_RUN_SANDBOX_ALLOW_LOCAL` | (空) | 隔離環境から届くよう許可するコンマ区切りの `ポート` / `ホスト:ポート` / `[IPv6]:ポート`。前後の空白と空要素は無視、読めない値は起動せず exit 2 `invalid_allow_local`（`detail` に該当値）。 |
 | `AGY_RUN_SANDBOX_RO_BINDS` | (空) | サンドボックス内に追加する読み取り専用 bind パス一覧（コロン区切り）。 |
 | `AGY_RUN_SANDBOX_RW_BINDS` | (空) | サンドボックス内に追加する書き込み可能 bind パス一覧（コロン区切り）。 |
+| `AGY_RUN_SANDBOX_DBUS` | (空) | `full` のときだけ元の D-Bus セッションソケットを bind して警告を 1 件出す。既定は `org.freedesktop.secrets` 限定の中継。 |
 | `AGY_RUN_SANDBOX_NO_DBUS` | (空) | `1`, `true`, `yes`, `on` で D-Bus セッションソケットの bind を停止。エスケープ経路遮断用。 |
 | `AGY_RUN_INDEX_MAX_BYTES` | 10485760 (10MB) | `index.jsonl` のローテーション閾値バイト数。0 でローテーション無効。 |
 | `GH_TOKEN` / `GITHUB_TOKEN` | (空) | ホストの GitHub 認証トークン。サンドボックス内へパイプ経由で安全に再注入される。 |
@@ -200,8 +204,10 @@
 | `internal/runner/detach_linux_test.go` | 起動元（Claudeなど）からのプロセスグループ分離 (`detachFromLauncher`) を検証し、親の kill による巻き込み中断を防止。 |
 | `internal/runner/ghtoken_pipe_integration_test.go` | `GH_TOKEN` を cmdline 引数に公開せず fd パイプ経由で安全注入する機構を保障。 |
 | `internal/runner/signal_test.go` | SIGINT/SIGTERM 受信時に agy プロセスグループ全体を連動して kill し、プロセス孤立を防止することを保障。 |
+| `internal/runner/net_isolation_test.go` | `NetIsolation` の統合テスト（本物の bwrap）: T1 隔離環境から localhost / `*.localhost` / LAN アドレスへ届かず中継が 403 と `blocked_local` を返すことと `AGY_RUN_SANDBOX_NET=host` の裏付け、T2 `AGY_RUN_SANDBOX_ALLOW_LOCAL` のポート許可と別ポート拒否、T3 隔離環境内サーバーへの `localhost` 接続、T4 橋渡しの終了コード・標準入出力・`GH_TOKEN`・タイムアウト/SIGTERM 後のプロセスと一時フォルダの片付け・起動失敗時は子を起動しないこと・隔離環境外の隠しサブコマンドが exit 2、および環境変数の不正値で exit 2 を保障。 |
 | `internal/sandbox/bwrap_test.go` | bwrap 引数組み立て、ワンショット型トークン削除スクリプト、D-Bus/git-worktree/RO/RW bind の正確性を保障。 |
-| `internal/sandbox/netlog_test.go` | プロキシ (`Proxy`) の CONNECT トンネル/HTTP 中継動作および `net-access.jsonl` への直列化追記を保障。 |
+| `internal/sandbox/netlog_test.go` | unix ソケットで待ち受けるプロキシ (`Proxy`) の CONNECT トンネル/HTTP 中継動作、停止の有界性、`net-access.jsonl` への直列化追記を保障。 |
+| `internal/sandbox/net_isolation_policy_test.go` | `NetIsolation` の単体テスト: T5 拒否アドレス判定の境界表（IPv4 埋め込み IPv6・差し替えた自身のアドレス/サブネット・インターフェース取得失敗での拒否）、T6 名前解決 1 回と判定アドレスへの接続、T7 許可の読み取り、T8 unix ソケットでも停止が無期限に待たないことを保障。 |
 | `internal/slot/slot_test.go` | 並行スロットロック (`flock`) の排他制御、タイムアウト、プロセス終了時の自動アンロックを保障。 |
 | `internal/watchdog/watchdog_test.go` | アイドルタイムアウト (`Stall`) と絶対タイムアウト (`AbsTimeout`) の順序制御およびハートビート監視を保障。 |
 | `internal/workspace/workspace_test.go` | agy の書き込み先が兄弟 worktree にずれる現象の事前警告検出を保障。 |

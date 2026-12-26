@@ -27,6 +27,7 @@ import (
 	"github.com/rengotaku/agy-run/internal/emit"
 	"github.com/rengotaku/agy-run/internal/index"
 	"github.com/rengotaku/agy-run/internal/modelalias"
+	"github.com/rengotaku/agy-run/internal/netbridge"
 	"github.com/rengotaku/agy-run/internal/printtimeout"
 	"github.com/rengotaku/agy-run/internal/ratelimit"
 	"github.com/rengotaku/agy-run/internal/runcmd"
@@ -73,6 +74,23 @@ func Run(cfg config.Config, opt Options) int {
 	// Ensure the state dir exists so the slot lock files can be created even on
 	// a fresh machine (agy normally creates it, but do not depend on that).
 	_ = os.MkdirAll(paths.StateDir, 0o755)
+
+	// Validate sandbox network env knobs before launching anything.
+	if _, _, reason, detail := validateSandboxEnv(cfg); reason != "" {
+		hint := ""
+		switch reason {
+		case "invalid_sandbox_net":
+			hint = "AGY_RUN_SANDBOX_NET は未指定（隔離）か host だけを指定できます。"
+		case "invalid_allow_local":
+			hint = "AGY_RUN_SANDBOX_ALLOW_LOCAL は ポート / ホスト:ポート / [IPv6]:ポート のカンマ区切りです（例: 8080,printer.lan:80,[fd00::1]:80）。"
+		}
+		e.Emit(emit.Result{ExitCode: config.ExitUsage, Error: &emit.Error{
+			Reason: reason,
+			Detail: detail,
+			Hint:   hint,
+		}})
+		return config.ExitUsage
+	}
 
 	// Guard 0: validate or resolve -m candidates.
 	// When -m starts with '@', resolve the alias against models.json, drop
@@ -230,6 +248,30 @@ func Run(cfg config.Config, opt Options) int {
 	}()
 
 	return execute(ctx, cfg, opt, e, paths, resolvedModels, droppedModels)
+}
+
+// validateSandboxEnv validates AGY_RUN_SANDBOX_NET and
+// AGY_RUN_SANDBOX_ALLOW_LOCAL when the sandbox is enabled. It returns the
+// normalized net mode, parsed allow rules, or a non-empty reason/detail.
+func validateSandboxEnv(cfg config.Config) (mode string, rules []netbridge.AllowRule, reason, detail string) {
+	if !cfg.Sandbox {
+		return "", nil, "", ""
+	}
+	mode = strings.TrimSpace(cfg.SandboxNet)
+	if mode != "" && mode != "host" {
+		return "", nil, "invalid_sandbox_net", cfg.SandboxNet
+	}
+	rules, err := netbridge.ParseAllowLocal(cfg.AllowLocal)
+	if err != nil {
+		var inv *netbridge.InvalidAllowLocalError
+		if errors.As(err, &inv) {
+			detail = inv.Value
+		} else {
+			detail = cfg.AllowLocal
+		}
+		return "", nil, "invalid_allow_local", detail
+	}
+	return mode, rules, "", ""
 }
 
 type sigKey struct{}
@@ -496,6 +538,13 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		}
 	}
 	if cfg.Sandbox {
+		netMode, allowRules, _, _ := validateSandboxEnv(cfg)
+		hostNet := netMode == "host"
+		if hostNet {
+			sandboxWarnings = append(sandboxWarnings,
+				"AGY_RUN_SANDBOX_NET=host を指定したため、sandbox のネットワーク分離を行わずホストと共有しています（同じ PC の localhost や LAN のサービスに届きます）。")
+		}
+
 		netLogPath = filepath.Join(paths.LogDir, "net-access.jsonl")
 		logW, ferr := sandbox.OpenLogFile(netLogPath)
 		if ferr != nil {
@@ -506,12 +555,24 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 
 		runID := fmt.Sprintf("%s-%d", start.Format("20060102_150405"), os.Getpid())
 		proxy := sandbox.NewProxy(runID, logW)
-		addr, perr := proxy.Start()
+		if !hostNet {
+			proxy.SetPolicy(sandbox.NewTargetPolicy(allowRules))
+		}
+		proxySocket, perr := proxy.StartUnix()
 		if perr != nil {
 			_ = bodyCap.Close()
 			return errResult("sandbox_proxy_start_failed", perr), config.ExitUsage, logFile
 		}
 		defer func() { _ = proxy.Stop() }()
+
+		selfExe, exErr := os.Executable()
+		if exErr != nil {
+			_ = bodyCap.Close()
+			return errResult("self_exe_error", exErr), config.ExitUsage, logFile
+		}
+		if real, rerr := filepath.EvalSymlinks(selfExe); rerr == nil {
+			selfExe = real
+		}
 
 		// The availability check above already confirmed bwrap exists; look it
 		// up again here to get its resolved path (cheap, avoids threading it
@@ -522,8 +583,11 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 			return errResult("bwrap_not_found", lerr), config.ExitUsage, logFile
 		}
 
-		sbOpt, ghToken := sandboxOptions(opt, effectiveWorkDir(cfg), "http://"+addr)
+		sbOpt, ghToken := sandboxOptions(opt, effectiveWorkDir(cfg), "")
 		sbOpt.Dangerous = cfg.Dangerous
+		sbOpt.ShareNet = hostNet
+		sbOpt.SelfExe = selfExe
+		sbOpt.NetBridgeSocket = proxySocket
 
 		// D-Bus: by default expose only a private xdg-dbus-proxy socket
 		// filtered to org.freedesktop.secrets. The original session bus socket
@@ -585,10 +649,22 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		if sbOpt.GHTokenFD > 0 {
 			execArgv = sandbox.WrapExecWithSecretEnv(sandbox.GHTokenSecretPath, "GH_TOKEN", execArgv)
 		}
+		bridgeMode := "isolated"
+		if hostNet {
+			bridgeMode = "host"
+		}
+		bridgeArgv := []string{
+			netbridge.NetBridgePath, netbridge.HiddenCommand,
+			"--socket", proxySocket,
+			"--allow-local", cfg.AllowLocal,
+			"--mode", bridgeMode,
+			"--",
+		}
+		bridgeArgv = append(bridgeArgv, execArgv...)
 
 		binPath = bwrapBin
 		spawnArgv = append(append([]string{}, bwrapArgs...), "--")
-		spawnArgv = append(spawnArgv, execArgv...)
+		spawnArgv = append(spawnArgv, bridgeArgv...)
 	}
 
 	// agy's stdout is captured (not forwarded live): the raw body is folded into
