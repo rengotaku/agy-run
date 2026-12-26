@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -28,9 +29,10 @@ type LogEntry struct {
 	Error     string  `json:"error,omitempty"`
 }
 
-// Proxy is a CONNECT-tunnel + plain-HTTP forward proxy that only records what
-// passed through — it never inspects payloads and never refuses a request on
-// policy grounds. A dial failure is still logged (with the error field set)
+// Proxy is a CONNECT-tunnel + plain-HTTP forward proxy that records what
+// passed through. It never inspects payloads. When a policy is set it refuses
+// targets on the host or a local/private network with 403 (issue #71); every
+// other target is allowed. A dial failure is still logged (with the error field set)
 // and reported to the client as a normal gateway error; it never blocks or
 // crashes the sandboxed process. Proxy is safe for concurrent connections:
 // every log line is written under a mutex as a single io.Writer.Write call so
@@ -54,6 +56,20 @@ type Proxy struct {
 
 	dialCtx    context.Context
 	cancelDial context.CancelFunc
+
+	dir      string
+	socket   string
+	lockFile *os.File
+	policy   *TargetPolicy
+	dialFn   func(ctx context.Context, network, addr string) (net.Conn, error)
+	stopOnce sync.Once
+	stopErr  error
+}
+
+// SetPolicy installs local-network filtering on the proxy. Call before
+// StartUnix; a nil policy (the default / host-network mode) forwards all.
+func (p *Proxy) SetPolicy(pol *TargetPolicy) {
+	p.policy = pol
 }
 
 // NewProxy returns a Proxy that appends one JSON line per connection to out.
@@ -75,60 +91,81 @@ func OpenLogFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 }
 
-// Start listens on 127.0.0.1:0 and begins serving in the background. It
-// returns the "host:port" the sandboxed process's HTTP(S)_PROXY env vars
-// should point at.
-func (p *Proxy) Start() (addr string, err error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+// StartUnix listens on a private unix socket in a fresh 0700 directory (same
+// placement/lock/cleanup scheme as the D-Bus proxy) and begins serving in the
+// background. It returns the socket path to bind into the sandbox; the
+// in-sandbox bridge connects to it.
+func (p *Proxy) StartUnix() (socket string, err error) {
+	cleanupStaleProxyDirs(netProxyDirPrefix)
+	dir, sock, err := createProxyDir(netProxyDirPrefix, "net")
 	if err != nil {
 		return "", err
 	}
+	lockFile, err := lockProxyDir(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		releaseProxyDir(lockFile, dir)
+		return "", err
+	}
+	_ = os.Chmod(sock, 0o600)
+	p.dir = dir
+	p.socket = sock
+	p.lockFile = lockFile
 	p.ln = ln
 	p.wg.Add(1)
 	go p.serve()
-	return ln.Addr().String(), nil
+	return sock, nil
 }
 
 // Stop closes the listener and waits up to 2 seconds for in-flight
 // connections to finish and write their log lines. If any are still open
 // after that, it closes every remaining connection on both sides (and cancels
 // any dial still in progress), waits for their log lines to be written, and
-// returns. It never waits indefinitely.
+// removes the private socket directory. It never waits indefinitely.
 func (p *Proxy) Stop() error {
-	if p.ln == nil {
-		return nil
-	}
-	err := p.ln.Close()
+	p.stopOnce.Do(func() {
+		if p.ln == nil {
+			return
+		}
+		err := p.ln.Close()
 
-	done := make(chan struct{})
-	go func() {
-		p.wg.Wait()
-		close(done)
-	}()
+		done := make(chan struct{})
+		go func() {
+			p.wg.Wait()
+			close(done)
+		}()
 
-	timer := time.NewTimer(2 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-done:
-		p.cancelDial()
-		return err
-	case <-timer.C:
-	}
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-done:
+			p.cancelDial()
+			p.stopErr = err
+		case <-timer.C:
+			p.connMu.Lock()
+			p.stopping = true
+			open := make([]net.Conn, 0, len(p.conns))
+			for c := range p.conns {
+				open = append(open, c)
+			}
+			p.connMu.Unlock()
 
-	p.connMu.Lock()
-	p.stopping = true
-	open := make([]net.Conn, 0, len(p.conns))
-	for c := range p.conns {
-		open = append(open, c)
-	}
-	p.connMu.Unlock()
-
-	p.cancelDial()
-	for _, c := range open {
-		_ = c.Close()
-	}
-	<-done
-	return err
+			p.cancelDial()
+			for _, c := range open {
+				_ = c.Close()
+			}
+			<-done
+			p.stopErr = err
+		}
+		timer.Stop()
+		releaseProxyDir(p.lockFile, p.dir)
+		p.lockFile = nil
+		p.dir = ""
+	})
+	return p.stopErr
 }
 
 // trackConn records an open connection so Stop can forcibly close it if it
@@ -154,6 +191,9 @@ func (p *Proxy) untrackConn(c net.Conn) {
 }
 
 func (p *Proxy) dial(target string) (net.Conn, error) {
+	if p.dialFn != nil {
+		return p.dialFn(p.dialCtx, "tcp", target)
+	}
 	return (&net.Dialer{}).DialContext(p.dialCtx, "tcp", target)
 }
 
@@ -191,6 +231,77 @@ func (p *Proxy) handleConn(c net.Conn) {
 	p.handleForward(c, req, start)
 }
 
+type blockedTarget struct {
+	Target string
+	IP     string
+	Reason string
+}
+
+func (b *blockedTarget) logError() string {
+	return fmt.Sprintf("blocked_local: %s -> %s (%s)", b.Target, b.IP, b.Reason)
+}
+
+func (b *blockedTarget) body() string {
+	return fmt.Sprintf(
+		"blocked by agy-run sandbox: %s resolves to %s (%s).\n"+
+			"To allow it, set AGY_RUN_SANDBOX_ALLOW_LOCAL, for example:\n"+
+			"  AGY_RUN_SANDBOX_ALLOW_LOCAL=%s   (this PC's localhost/own addresses, this port only)\n"+
+			"  AGY_RUN_SANDBOX_ALLOW_LOCAL=<host>:<port>   (a specific host name or address and port)\n",
+		b.Target, b.IP, b.Reason, portOfTarget(b.Target))
+}
+
+func portOfTarget(target string) string {
+	_, p := splitHostPort(target)
+	if p == 0 {
+		return "<port>"
+	}
+	return strconv.Itoa(p)
+}
+
+func writeHTTPError(c net.Conn, status, body string) {
+	_, _ = fmt.Fprintf(c, "HTTP/1.1 %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		status, len(body), body)
+}
+
+// decideDial applies the local-network policy (if any) and returns the
+// numeric addresses to dial in order. The second result is non-nil when the
+// target was blocked and an HTTP 403 must be returned.
+func (p *Proxy) decideDial(host string, port int, fallbackTarget string) ([]string, *blockedTarget, error) {
+	if p.policy == nil {
+		return []string{fallbackTarget}, nil, nil
+	}
+	dec, err := p.policy.Decide(p.dialCtx, host, port)
+	if err != nil {
+		return nil, nil, err
+	}
+	if dec.Blocked {
+		return nil, &blockedTarget{Target: dec.BlockedTarget, IP: dec.BlockedIP, Reason: dec.Reason}, nil
+	}
+	if len(dec.DialAddrs) > 0 {
+		return dec.DialAddrs, nil, nil
+	}
+	if dec.DialAddr != "" {
+		return []string{dec.DialAddr}, nil, nil
+	}
+	return nil, nil, fmt.Errorf("no dial address for %s", host)
+}
+
+// dialAny tries every allowed resolved address in order until one connects.
+func (p *Proxy) dialAny(targets []string) (net.Conn, error) {
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("no dial address")
+	}
+	var lastErr error
+	for _, target := range targets {
+		dst, err := p.dial(target)
+		if err == nil {
+			return dst, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 // handleConnect implements the HTTPS tunnel path: dial the target once,
 // answer "200 Connection Established", then relay bytes verbatim in both
 // directions (the whole point of CONNECT is that the proxy never looks
@@ -202,7 +313,18 @@ func (p *Proxy) handleConnect(c net.Conn, br *bufio.Reader, req *http.Request, s
 	}
 	host, port := splitHostPort(target)
 
-	dst, err := p.dial(target)
+	dialTargets, blocked, derr := p.decideDial(host, port, target)
+	if blocked != nil {
+		writeHTTPError(c, "403 Forbidden", blocked.body())
+		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: blocked.logError()}, start)
+		return
+	}
+	if derr != nil {
+		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: derr.Error()}, start)
+		return
+	}
+	dst, err := p.dialAny(dialTargets)
 	if err != nil {
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: err.Error()}, start)
@@ -241,7 +363,18 @@ func (p *Proxy) handleForward(c net.Conn, req *http.Request, start time.Time) {
 	target := net.JoinHostPort(host, portStr)
 	_, port := splitHostPort(target)
 
-	dst, err := p.dial(target)
+	dialTargets, blocked, derr := p.decideDial(host, port, target)
+	if blocked != nil {
+		writeHTTPError(c, "403 Forbidden", blocked.body())
+		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: blocked.logError()}, start)
+		return
+	}
+	if derr != nil {
+		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: derr.Error()}, start)
+		return
+	}
+	dst, err := p.dialAny(dialTargets)
 	if err != nil {
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		p.log(LogEntry{Method: req.Method, Host: host, Port: port, Error: err.Error()}, start)
@@ -295,12 +428,12 @@ func relay(br *bufio.Reader, c net.Conn, dst net.Conn) (up, down int64) {
 	return
 }
 
-// closeWrite half-closes the write side of a TCP connection so the peer sees
-// EOF without the read side being torn down too. Non-TCP conns are left
-// alone; the caller's deferred Close() still reclaims them.
+// closeWrite half-closes the write side of a TCP or unix connection so the
+// peer sees EOF without the read side being torn down too. Other conns are
+// left alone; the caller's deferred Close() still reclaims them.
 func closeWrite(c net.Conn) {
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
 	}
 }
 

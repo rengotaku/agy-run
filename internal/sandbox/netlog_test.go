@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -21,26 +22,32 @@ import (
 func newTestProxy(t *testing.T, runID string, out io.Writer) (*Proxy, string) {
 	t.Helper()
 	p := NewProxy(runID, out)
-	addr, err := p.Start()
+	addr, err := p.StartUnix()
 	if err != nil {
-		t.Fatalf("Start: %v", err)
+		t.Fatalf("StartUnix: %v", err)
 	}
 	return p, addr
 }
 
 func proxyClient(t *testing.T, addr string, insecure bool) *http.Client {
 	t.Helper()
-	proxyURL, err := url.Parse("http://" + addr)
+	proxyURL, err := url.Parse("http://agy-run-proxy")
 	if err != nil {
 		t.Fatalf("parse proxy addr: %v", err)
 	}
 	// DisableKeepAlives: our minimal proxy logs a connection once it closes
-	// (one JSONL line per TCP connection, matching a real bwrap sandbox where
+	// (one JSONL line per connection, matching a real bwrap sandbox where
 	// the connection ends when agy's process exits). A keep-alive client
 	// would leave the connection idle-open forever and the test would hang
 	// waiting for Proxy.Stop() to observe EOF, so tests force each request
 	// onto its own short-lived connection.
-	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
+	tr := &http.Transport{
+		Proxy: http.ProxyURL(proxyURL),
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", addr)
+		},
+		DisableKeepAlives: true,
+	}
 	if insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // test-only self-signed backend
 	}
@@ -184,7 +191,7 @@ func TestProxyLogsDialErrorWithoutBlocking(t *testing.T) {
 	var logBuf bytes.Buffer
 	p, addr := newTestProxy(t, "run-dialerr", &logBuf)
 
-	conn, err := net.Dial("tcp", addr)
+	conn, err := net.Dial("unix", addr)
 	if err != nil {
 		t.Fatalf("dial proxy: %v", err)
 	}
@@ -276,11 +283,16 @@ func TestProxyForwardToKeepAliveServerDoesNotBlockStop(t *testing.T) {
 	var logBuf bytes.Buffer
 	p, addr := newTestProxy(t, "run-keepalive", &logBuf)
 
-	proxyURL, err := url.Parse("http://" + addr)
+	proxyURL, err := url.Parse("http://agy-run-proxy")
 	if err != nil {
 		t.Fatalf("parse proxy addr: %v", err)
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	tr := &http.Transport{
+		Proxy: http.ProxyURL(proxyURL),
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", addr)
+		},
+	}
 	t.Cleanup(tr.CloseIdleConnections)
 	client := &http.Client{Transport: tr}
 
@@ -326,7 +338,7 @@ func TestProxyStopIsBoundedWithOpenTunnel(t *testing.T) {
 	var logBuf bytes.Buffer
 	p, addr := newTestProxy(t, "run-tunnel-stop", &logBuf)
 
-	conn, err := net.Dial("tcp", addr)
+	conn, err := net.Dial("unix", addr)
 	if err != nil {
 		t.Fatalf("dial proxy: %v", err)
 	}

@@ -12,15 +12,15 @@ import (
 
 // Exit codes (contract — callers depend on these).
 const (
-	ExitOK          = 0   // success
-	ExitUsage       = 2   // bad flags / missing prompt
-	ExitLockTimeout      = 4   // could not acquire a concurrency slot within -w
-	ExitRateLimited      = 42  // empty body + rate-limit signature in log
-	ExitArtifactMissing  = 43  // artifact-generating tools called but zero artifacts written
-	ExitStall            = 44  // idle watchdog: heartbeat stalled past idle limit
-	ExitAuthRequired     = 45  // non-interactive run hit interactive OAuth prompt
-	ExitPrintTimeout     = 46  // agy exited due to --print-timeout
-	ExitAbsTimeout  = 124 // absolute wall-clock limit exceeded
+	ExitOK              = 0   // success
+	ExitUsage           = 2   // bad flags / missing prompt
+	ExitLockTimeout     = 4   // could not acquire a concurrency slot within -w
+	ExitRateLimited     = 42  // empty body + rate-limit signature in log
+	ExitArtifactMissing = 43  // artifact-generating tools called but zero artifacts written
+	ExitStall           = 44  // idle watchdog: heartbeat stalled past idle limit
+	ExitAuthRequired    = 45  // non-interactive run hit interactive OAuth prompt
+	ExitPrintTimeout    = 46  // agy exited due to --print-timeout
+	ExitAbsTimeout      = 124 // absolute wall-clock limit exceeded
 )
 
 // ExitForSignal returns the standard 128 + signal number exit code for a signal.
@@ -30,14 +30,14 @@ func ExitForSignal(sig syscall.Signal) int {
 
 // Defaults for the durations and concurrency knobs.
 const (
-	DefaultPrintTimeout   = "240s"
-	DefaultLockWait       = 240   // seconds
-	DefaultMaxConcurrency = 3     // AGY_RUN_MAX_CONCURRENCY
-	DefaultIdleLimitSec   = 600   // AGY_RUN_IDLE_LIMIT  (10 min)
-	DefaultAbsLimitSec    = 3600  // AGY_RUN_ABS_LIMIT   (60 min)
-	DefaultPollSec        = 20    // AGY_RUN_POLL
-	CooldownSec           = 30    // post-kill cooldown
-	DefaultMaxQuotaWait   = 14400 // AGY_RUN_MAX_QUOTA_WAIT (4h cap for --wait-quota)
+	DefaultPrintTimeout    = "240s"
+	DefaultLockWait        = 240   // seconds
+	DefaultMaxConcurrency  = 3     // AGY_RUN_MAX_CONCURRENCY
+	DefaultIdleLimitSec    = 600   // AGY_RUN_IDLE_LIMIT  (10 min)
+	DefaultAbsLimitSec     = 3600  // AGY_RUN_ABS_LIMIT   (60 min)
+	DefaultPollSec         = 20    // AGY_RUN_POLL
+	CooldownSec            = 30    // post-kill cooldown
+	DefaultMaxQuotaWait    = 14400 // AGY_RUN_MAX_QUOTA_WAIT (4h cap for --wait-quota)
 	DefaultToolRepeatLimit = 10    // AGY_RUN_TOOL_REPEAT_LIMIT
 
 	// DefaultIndexMaxBytes is the size (bytes) at which internal/index rotates
@@ -61,6 +61,8 @@ type Config struct {
 	Workspace    string   // -W / --workspace (agy cmd.Dir; "" keeps caller cwd)
 	WaitQuota    bool     // --wait-quota (parse "Resets in" and wait once, bounded)
 	Sandbox      bool     // 既定 ON。--no-sandbox / AGY_RUN_SANDBOX=0 で無効化（bwrap isolation + net logging）
+	SandboxNet   string   // AGY_RUN_SANDBOX_NET ("" = isolated, "host" = share host network)
+	AllowLocal   string   // AGY_RUN_SANDBOX_ALLOW_LOCAL (raw; validated by runner)
 	Prompt       string   // joined trailing args
 
 	MaxConcurrency  int // AGY_RUN_MAX_CONCURRENCY (>=1)
@@ -156,6 +158,8 @@ func Parse(argv []string, env Env) (cfg Config, wantHelp bool, err error) {
 			cfg.Sandbox = envBool(env, "AGY_RUN_SANDBOX")
 		}
 	}
+	cfg.SandboxNet = strings.TrimSpace(env("AGY_RUN_SANDBOX_NET"))
+	cfg.AllowLocal = env("AGY_RUN_SANDBOX_ALLOW_LOCAL")
 
 	return cfg, false, nil
 }
