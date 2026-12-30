@@ -23,10 +23,16 @@ import (
 // Result is the single JSON object agy-run writes to stdout: the complete
 // outcome of one invocation. Zero-valued optional fields are omitted.
 type Result struct {
-	Body           string   `json:"body"`
-	ConversationID string   `json:"conversation_id,omitempty"`
-	BodyFile       string   `json:"body_file,omitempty"`
-	Artifacts      []string `json:"artifacts,omitempty"`
+	Body           string `json:"body"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	// PreviousConversationID is the original -C conversation when carryover
+	// switched to a fresh conversation. Omitted when no switch happened.
+	PreviousConversationID string `json:"previous_conversation_id,omitempty"`
+	// HandoffFile is the handoff material path written for a carryover switch.
+	// Omitted when no switch happened.
+	HandoffFile string   `json:"handoff_file,omitempty"`
+	BodyFile    string   `json:"body_file,omitempty"`
+	Artifacts   []string `json:"artifacts,omitempty"`
 	// Model is the agy model actually used for the emitted attempt (the
 	// resolved fallback when -m carried a comma-separated list). Empty when the
 	// caller passed no -m (agy ran on its own default).

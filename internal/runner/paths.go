@@ -13,6 +13,7 @@ type Paths struct {
 	BrainDir    string // <state>/brain (image artifacts + transcripts)
 	LogDir      string // <state>/log
 	LastBodyDir string // <state>/last-body
+	HandoffDir  string // <state>/handoff (carryover materials)
 	IndexFile   string // index.jsonl
 	KillStamp   string // .agy-run.last-kill
 	SlotDir     string // dir holding .agy-run.slot.N lock files
@@ -33,6 +34,7 @@ func DefaultPaths(home string, getenv func(string) string) Paths {
 		BrainDir:    filepath.Join(state, "brain"),
 		LogDir:      filepath.Join(state, "log"),
 		LastBodyDir: filepath.Join(state, "last-body"),
+		HandoffDir:  filepath.Join(state, "handoff"),
 		IndexFile:   filepath.Join(dataHome, "agy-run", "index.jsonl"),
 		KillStamp:   filepath.Join(state, ".agy-run.last-kill"),
 		SlotDir:     state,

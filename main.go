@@ -30,7 +30,7 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
 使い方:
   agy-run [-t <dur>] [-m <model[,fallback...]>] [-c | -C <conversation-id>]
           [-w <lock-wait-sec>] [-W <workspace-dir>] [--wait-quota]
-          [-d] [-a <extra-arg>]... [--no-sandbox] <prompt>
+          [--keep-conversation] [-d] [-a <extra-arg>]... [--no-sandbox] <prompt>
 
 フラグ:
     -t  agy の --print-timeout（既定 240s。数値のみなら s を補完）。
@@ -56,8 +56,15 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
             - models_file_error:   models.json 不在、読取失敗、壊れた JSON、chains 不正
             - unknown_model_alias: 指定した名前が chains に未定義（hint に定義済みエイリアスをソートして表示）
             - no_available_model:  連鎖内の全候補が agy models に無く全滅
-    -c  直近会話の継続
-    -C  会話ID (<conversation-id>) を指定して継続（前回結果 JSON の conversation_id）
+    -c  直近会話の継続（引き継ぎ判定の対象外。起動前に会話 ID が分からないため）
+    -C  会話ID (<conversation-id>) を指定して継続（前回結果 JSON の conversation_id）。
+        最後のモデル呼び出しから空き時間が AGY_RUN_CARRYOVER_IDLE_SEC 秒（既定 300）以上あり、
+        かつ文脈が AGY_RUN_CARRYOVER_MIN_TOKENS トークン（既定 100000）を超えるときは、
+        --conversation を付けずに引き継ぎ資料を付けた新しい会話で始める。
+        資料は ~/.gemini/antigravity-cli/handoff/<元のID>-<YYYYMMDD_HHMMSS>.md に書く。
+        判定は空きスロット取得後、agy 起動直前に毎回行い、一度切り替えたら実行中は戻らない。
+        資料を書けないときは切り替えず exit 2 (reason: handoff_write_error) で止まる。
+    --keep-conversation  -C の引き継ぎ判定を行わず、今までどおり会話を続ける
     -w  スロットロック待ち秒数（既定 240）。空きスロットを取れなければ exit 4
     -W  agy の作業ディレクトリ（cmd.Dir）を固定（--workspace も可）。
         agy の RUN_COMMAND(build/test) の cwd 誤解決を防ぐ。対象リポの main
@@ -104,6 +111,9 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
     - 有界並列: agy-run 同士を N スロット（AGY_RUN_MAX_CONCURRENCY・既定 3）で並列化。
       超過分は空きスロット待ち → 取れなければ exit 4
     - 会話継続: 結果 JSON に conversation_id を出す → -C <id> で文脈を保った追撃ができる
+    - 会話の引き継ぎ: -C で空き時間と文脈が閾値を超えたら、transcript_full.jsonl から
+      依頼・最後の回答・読んだファイルを資料に書き、新会話の前置きを付けて起動する
+      （最後のモデル呼び出しがファイル最終行なら更新時刻、それ以外はその行の created_at を使う）
     - 生成画像の検出: agy は本文にパスを出さない（「生成しました」等のテキストのみ）ため、
       今回の実行で新規作成された画像を検出し artifacts[]（絶対パス配列）で返す
     - モデルフォールバック / quota 待機: -m "A,B" で rate_limited 時に次候補へ自動再試行。
@@ -123,6 +133,8 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
     AGY_RUN_POLL             watchdog ポーリング秒（既定 20）
     AGY_RUN_MAX_QUOTA_WAIT   --wait-quota の待機上限秒（既定 14400 = 4時間）
     AGY_RUN_TOOL_REPEAT_LIMIT 成果物ツールの連続呼び出しによる空転検出閾値（既定 10）
+    AGY_RUN_CARRYOVER_IDLE_SEC  -C で新会話に切り替える空き時間の閾値秒（既定 300）
+    AGY_RUN_CARRYOVER_MIN_TOKENS -C で新会話に切り替える文脈トークン数の閾値（既定 100000。0 で機能を止める）
     AGY_RUN_SANDBOX          sandbox の on/off（0/false で無効化、1/true/yes などで有効化）。
                              フラグ未指定時のみ参照（既定は ON）
     AGY_RUN_SANDBOX_RO_BINDS 追加の読み取り専用 bind（コロン区切り、存在しないパスは無視）
@@ -146,6 +158,8 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
     {
       "body":                 "agy の回答本文",
       "conversation_id":      "継続用 ID（agy-run -C <id>）",
+      "previous_conversation_id": "引き継ぎで新会話に切り替えたときの元の会話 ID（切り替えないときは省略）",
+      "handoff_file":         "引き継ぎ資料のパス（切り替えたときのみ。切り替えないときは省略）",
       "body_file":            "本文の決定論的コピー先パス（純本文を読むならこのファイル）",
       "artifacts":            ["生成画像の絶対パス", ...],
       "model":                "実際に使用したモデル（-m 指定時）",
@@ -165,7 +179,7 @@ const usage = `agy-run: agy (Antigravity CLI) を安全に呼ぶラッパー (Go
         agy-run "質問" 2>/dev/null | jq -r '.warnings[]?'    # 警告を列挙
 
 exit code:
-    0=成功 / 2=引数エラー（unknown_model / invalid_model_alias / models_file_error / unknown_model_alias / no_available_model 等） /
+    0=成功 / 2=引数エラー（unknown_model / invalid_model_alias / models_file_error / unknown_model_alias / no_available_model / handoff_write_error 等） /
     4=スロットロック待ちタイムアウト /
     42=レート制限（本文ゼロ＋ログに 429）/ 43=成果物生成失敗（成果物ツール呼出あり＋artifactsゼロ）/
     44=アイドルストール（heartbeat 途絶）/ 45=認証要求（非対話実行中に interactive OAuth 要求）/

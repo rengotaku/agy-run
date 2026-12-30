@@ -30,15 +30,17 @@ func ExitForSignal(sig syscall.Signal) int {
 
 // Defaults for the durations and concurrency knobs.
 const (
-	DefaultPrintTimeout    = "240s"
-	DefaultLockWait        = 240   // seconds
-	DefaultMaxConcurrency  = 3     // AGY_RUN_MAX_CONCURRENCY
-	DefaultIdleLimitSec    = 600   // AGY_RUN_IDLE_LIMIT  (10 min)
-	DefaultAbsLimitSec     = 3600  // AGY_RUN_ABS_LIMIT   (60 min)
-	DefaultPollSec         = 20    // AGY_RUN_POLL
-	CooldownSec            = 30    // post-kill cooldown
-	DefaultMaxQuotaWait    = 14400 // AGY_RUN_MAX_QUOTA_WAIT (4h cap for --wait-quota)
-	DefaultToolRepeatLimit = 10    // AGY_RUN_TOOL_REPEAT_LIMIT
+	DefaultPrintTimeout       = "240s"
+	DefaultLockWait           = 240    // seconds
+	DefaultMaxConcurrency     = 3      // AGY_RUN_MAX_CONCURRENCY
+	DefaultIdleLimitSec       = 600    // AGY_RUN_IDLE_LIMIT  (10 min)
+	DefaultAbsLimitSec        = 3600   // AGY_RUN_ABS_LIMIT   (60 min)
+	DefaultPollSec            = 20     // AGY_RUN_POLL
+	CooldownSec               = 30     // post-kill cooldown
+	DefaultMaxQuotaWait       = 14400  // AGY_RUN_MAX_QUOTA_WAIT (4h cap for --wait-quota)
+	DefaultToolRepeatLimit    = 10     // AGY_RUN_TOOL_REPEAT_LIMIT
+	DefaultCarryoverIdleSec   = 300    // AGY_RUN_CARRYOVER_IDLE_SEC
+	DefaultCarryoverMinTokens = 100000 // AGY_RUN_CARRYOVER_MIN_TOKENS
 
 	// DefaultIndexMaxBytes is the size (bytes) at which internal/index rotates
 	// index.jsonl into index.jsonl.1 (kept to 3 generations, oldest dropped).
@@ -51,26 +53,29 @@ const (
 
 // Config is the fully-resolved invocation.
 type Config struct {
-	PrintTimeout string   // agy --print-timeout (unit-normalized)
-	Model        string   // -m / --model (raw; may be a comma-separated fallback list)
-	Continue     bool     // -c
-	ConvID       string   // -C
-	LockWait     int      // -w (seconds)
-	Dangerous    bool     // -d
-	ExtraArgs    []string // -a (repeatable)
-	Workspace    string   // -W / --workspace (agy cmd.Dir; "" keeps caller cwd)
-	WaitQuota    bool     // --wait-quota (parse "Resets in" and wait once, bounded)
-	Sandbox      bool     // 既定 ON。--no-sandbox / AGY_RUN_SANDBOX=0 で無効化（bwrap isolation + net logging）
-	SandboxNet   string   // AGY_RUN_SANDBOX_NET ("" = isolated, "host" = share host network)
-	AllowLocal   string   // AGY_RUN_SANDBOX_ALLOW_LOCAL (raw; validated by runner)
-	Prompt       string   // joined trailing args
+	PrintTimeout     string   // agy --print-timeout (unit-normalized)
+	Model            string   // -m / --model (raw; may be a comma-separated fallback list)
+	Continue         bool     // -c
+	ConvID           string   // -C
+	LockWait         int      // -w (seconds)
+	Dangerous        bool     // -d
+	KeepConversation bool     // --keep-conversation
+	ExtraArgs        []string // -a (repeatable)
+	Workspace        string   // -W / --workspace (agy cmd.Dir; "" keeps caller cwd)
+	WaitQuota        bool     // --wait-quota (parse "Resets in" and wait once, bounded)
+	Sandbox          bool     // 既定 ON。--no-sandbox / AGY_RUN_SANDBOX=0 で無効化（bwrap isolation + net logging）
+	SandboxNet       string   // AGY_RUN_SANDBOX_NET ("" = isolated, "host" = share host network)
+	AllowLocal       string   // AGY_RUN_SANDBOX_ALLOW_LOCAL (raw; validated by runner)
+	Prompt           string   // joined trailing args
 
-	MaxConcurrency  int // AGY_RUN_MAX_CONCURRENCY (>=1)
-	IdleLimitSec    int // AGY_RUN_IDLE_LIMIT
-	AbsLimitSec     int // AGY_RUN_ABS_LIMIT
-	PollSec         int // AGY_RUN_POLL
-	MaxQuotaWait    int // AGY_RUN_MAX_QUOTA_WAIT (seconds; --wait-quota upper bound)
-	ToolRepeatLimit int // AGY_RUN_TOOL_REPEAT_LIMIT
+	MaxConcurrency     int // AGY_RUN_MAX_CONCURRENCY (>=1)
+	IdleLimitSec       int // AGY_RUN_IDLE_LIMIT
+	AbsLimitSec        int // AGY_RUN_ABS_LIMIT
+	PollSec            int // AGY_RUN_POLL
+	MaxQuotaWait       int // AGY_RUN_MAX_QUOTA_WAIT (seconds; --wait-quota upper bound)
+	ToolRepeatLimit    int // AGY_RUN_TOOL_REPEAT_LIMIT
+	CarryoverIdleSec   int // AGY_RUN_CARRYOVER_IDLE_SEC
+	CarryoverMinTokens int // AGY_RUN_CARRYOVER_MIN_TOKENS (0 disables carryover)
 }
 
 // Env abstracts environment lookup for testability.
@@ -111,6 +116,8 @@ func Parse(argv []string, env Env) (cfg Config, wantHelp bool, err error) {
 			cfg.LockWait = w
 		case 'd':
 			cfg.Dangerous = true
+		case 'K':
+			cfg.KeepConversation = true
 		case 'a':
 			cfg.ExtraArgs = append(cfg.ExtraArgs, o.arg)
 		case 'W':
@@ -149,6 +156,8 @@ func Parse(argv []string, env Env) (cfg Config, wantHelp bool, err error) {
 	if cfg.ToolRepeatLimit < 1 {
 		cfg.ToolRepeatLimit = 1
 	}
+	cfg.CarryoverIdleSec = envInt(env, "AGY_RUN_CARRYOVER_IDLE_SEC", DefaultCarryoverIdleSec)
+	cfg.CarryoverMinTokens = envInt(env, "AGY_RUN_CARRYOVER_MIN_TOKENS", DefaultCarryoverMinTokens)
 
 	// Sandbox precedence: flag (--sandbox/--no-sandbox) > AGY_RUN_SANDBOX env >
 	// default (ON). AGY_RUN_SANDBOX=0/false disables, 1/true (or any other
@@ -165,14 +174,15 @@ func Parse(argv []string, env Env) (cfg Config, wantHelp bool, err error) {
 }
 
 // longOpts folds agy-run's long flags onto the internal short bytes Parse
-// dispatches on. --wait-quota, --sandbox and --no-sandbox have no short form,
-// so they use the private bytes 'Q', 'S' and 'N'.
+// dispatches on. --wait-quota, --sandbox, --no-sandbox and --keep-conversation
+// have no short form, so they use the private bytes 'Q', 'S', 'N' and 'K'.
 var longOpts = map[string]longOpt{
-	"workspace":  {short: 'W', takesArg: true},
-	"model":      {short: 'm', takesArg: true},
-	"wait-quota": {short: 'Q', takesArg: false},
-	"sandbox":    {short: 'S', takesArg: false},
-	"no-sandbox": {short: 'N', takesArg: false},
+	"workspace":         {short: 'W', takesArg: true},
+	"model":             {short: 'm', takesArg: true},
+	"wait-quota":        {short: 'Q', takesArg: false},
+	"sandbox":           {short: 'S', takesArg: false},
+	"no-sandbox":        {short: 'N', takesArg: false},
+	"keep-conversation": {short: 'K', takesArg: false},
 }
 
 // Continued reports whether this call continues an existing conversation.
