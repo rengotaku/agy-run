@@ -453,6 +453,70 @@ func TestCarryoverHandoffContents(t *testing.T) {
 	}
 }
 
+func TestCarryoverHandoffRequestHeadings(t *testing.T) {
+	home := newHome(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	freezeNow(t, now)
+	useCarryoverStub(t, home)
+	const oldConv = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const newConv = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	t.Setenv("STUB_CONV", newConv)
+
+	requests := []string{
+		"最初の依頼です\n\n空行のあとの行",
+		"二番目の依頼です",
+		"三番目の依頼です\n\nこれも空行のあと",
+		"最後の依頼です",
+	}
+	lines := []string{
+		carryoverUserLine(requests[0], now.Add(-20*time.Minute)),
+		carryoverModelLine("回答1", 200000, 0, 0, now.Add(-19*time.Minute)),
+		carryoverUserLine(requests[1], now.Add(-18*time.Minute)),
+		carryoverModelLine("回答2", 200000, 0, 0, now.Add(-17*time.Minute)),
+		carryoverUserLine(requests[2], now.Add(-16*time.Minute)),
+		carryoverModelLine("回答3", 200000, 0, 0, now.Add(-15*time.Minute)),
+		carryoverUserLine(requests[3], now.Add(-14*time.Minute)),
+	}
+	writeCarryoverTranscript(t, home, oldConv, lines, now.Add(-14*time.Minute))
+
+	rc, out, errb := run(t, home, []string{"-C", oldConv, "次の依頼"})
+	if rc != config.ExitOK {
+		t.Fatalf("rc = %d, want 0\nstderr: %s", rc, errb)
+	}
+	raw := parseResultMap(t, out)
+	handoff, _ := raw["handoff_file"].(string)
+	data, err := os.ReadFile(handoff)
+	if err != nil {
+		t.Fatalf("read handoff: %v", err)
+	}
+	text := string(data)
+	prev := -1
+	for i, req := range requests {
+		heading := fmt.Sprintf("### 依頼 %d", i+1)
+		at := strings.Index(text, heading)
+		if at < 0 {
+			t.Fatalf("handoff missing heading %q\n---\n%s", heading, text)
+		}
+		if at <= prev {
+			t.Errorf("heading %q is not in order (index=%d prev=%d)\n---\n%s", heading, at, prev, text)
+		}
+		prev = at
+		reqAt := strings.Index(text[at:], req)
+		if reqAt < 0 {
+			t.Errorf("request %d is not under heading %q\n---\n%s", i+1, heading, text)
+		}
+		if i+1 < len(requests) {
+			nextHeading := fmt.Sprintf("### 依頼 %d", i+2)
+			if nextAt := strings.Index(text[at:], nextHeading); nextAt >= 0 && reqAt > nextAt {
+				t.Errorf("request %d appears after next heading %q\n---\n%s", i+1, nextHeading, text)
+			}
+		}
+	}
+	if !strings.Contains(text, "最後の依頼は回答の前に止まっている") {
+		t.Errorf("handoff missing unanswered-last-request sentence\n---\n%s", text)
+	}
+}
+
 func TestCarryoverKeepFlag(t *testing.T) {
 	home := newHome(t)
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)

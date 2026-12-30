@@ -206,6 +206,7 @@ func buildCarryoverHandoff(prevID, transcriptPath string, requests []string, las
 			if i > 0 {
 				b.WriteString("\n")
 			}
+			fmt.Fprintf(&b, "### 依頼 %d\n\n", i+1)
 			b.WriteString(req)
 			if !strings.HasSuffix(req, "\n") {
 				b.WriteString("\n")
