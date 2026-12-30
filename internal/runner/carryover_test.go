@@ -800,3 +800,116 @@ cat '%s'
 		t.Errorf("sandbox could not read handoff %s; body=%q", wantHandoff, r.Body)
 	}
 }
+
+func TestCarryoverContinueAndConvIDDropsBothFlags(t *testing.T) {
+	home := newHome(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	freezeNow(t, now)
+	callDir := useCarryoverStub(t, home)
+	const oldConv = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const newConv = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	t.Setenv("STUB_CONV", newConv)
+	t.Setenv("STUB_BODY", "new answer")
+
+	at := now.Add(-10 * time.Minute)
+	writeCarryoverTranscript(t, home, oldConv, []string{
+		carryoverUserLine("前の依頼", now.Add(-15*time.Minute)),
+		carryoverModelLine("前の回答", 200000, 0, 0, at),
+	}, at)
+
+	rc, out, errb := run(t, home, []string{"-c", "-C", oldConv, "今回の依頼"})
+	if rc != config.ExitOK {
+		t.Fatalf("rc = %d, want 0\nstderr: %s", rc, errb)
+	}
+	args := callArgs(t, callDir, 1)
+	if hasArg(args, "--continue") || hasArg(args, "--conversation") {
+		t.Errorf("switch must drop both --continue and --conversation: %v", args)
+	}
+	wantHandoff := carryoverHandoffPath(home, oldConv, now)
+	prompt := callPrompt(t, callDir, 1)
+	if !strings.Contains(prompt, wantHandoff) || !strings.Contains(prompt, "今回の依頼") {
+		t.Errorf("prompt missing handoff path/current request: %q", prompt)
+	}
+	raw := parseResultMap(t, out)
+	if raw["previous_conversation_id"] != oldConv || raw["handoff_file"] != wantHandoff {
+		t.Errorf("result mismatch: prev=%v handoff=%v", raw["previous_conversation_id"], raw["handoff_file"])
+	}
+}
+
+func TestCarryoverHandoffSymlinkDoesNotOverwriteTarget(t *testing.T) {
+	home := newHome(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	freezeNow(t, now)
+	useCarryoverStub(t, home)
+	const oldConv = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const newConv = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	t.Setenv("STUB_CONV", newConv)
+
+	at := now.Add(-10 * time.Minute)
+	writeCarryoverTranscript(t, home, oldConv, []string{
+		carryoverUserLine("前の依頼", now.Add(-15*time.Minute)),
+		carryoverModelLine("前の回答", 200000, 0, 0, at),
+	}, at)
+
+	baseHandoff := carryoverHandoffPath(home, oldConv, now)
+	if err := os.MkdirAll(filepath.Dir(baseHandoff), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(target, []byte("do not touch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, baseHandoff); err != nil {
+		t.Fatal(err)
+	}
+
+	rc, out, errb := run(t, home, []string{"-C", oldConv, "今回の依頼"})
+	if rc != config.ExitOK {
+		t.Fatalf("rc = %d, want 0\nstderr: %s", rc, errb)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read symlink target: %v", err)
+	}
+	if string(got) != "do not touch" {
+		t.Errorf("symlink target was modified: %q", got)
+	}
+	wantHandoff := strings.TrimSuffix(baseHandoff, ".md") + "-2.md"
+	raw := parseResultMap(t, out)
+	if raw["handoff_file"] != wantHandoff {
+		t.Errorf("handoff_file = %v, want numbered fallback %q", raw["handoff_file"], wantHandoff)
+	}
+	if _, err := os.Stat(wantHandoff); err != nil {
+		t.Errorf("numbered handoff not written: %v", err)
+	}
+}
+
+func TestCarryoverHandoffSameSecondKeepsBothFiles(t *testing.T) {
+	home := newHome(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	const oldConv = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	dir := filepath.Join(home, ".gemini", "antigravity-cli", "handoff")
+
+	first, err := writeCarryoverHandoff(dir, oldConv, now, "first content")
+	if err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	second, err := writeCarryoverHandoff(dir, oldConv, now, "second content")
+	if err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	if first == second {
+		t.Fatalf("both writes used the same path %q", first)
+	}
+	wantFirst := filepath.Join(dir, oldConv+"-20261230_120000.md")
+	wantSecond := filepath.Join(dir, oldConv+"-20261230_120000-2.md")
+	if first != wantFirst || second != wantSecond {
+		t.Errorf("paths = %q, %q; want %q, %q", first, second, wantFirst, wantSecond)
+	}
+	if data, err := os.ReadFile(first); err != nil || string(data) != "first content" {
+		t.Errorf("first handoff = %q (err=%v), want first content", data, err)
+	}
+	if data, err := os.ReadFile(second); err != nil || string(data) != "second content" {
+		t.Errorf("second handoff = %q (err=%v), want second content", data, err)
+	}
+}

@@ -34,6 +34,7 @@ tags: [carryover, conversation, handoff, context]
    `--wait-quota` で待っている間に条件に当たることもあるため。いちど切り替えたら、その実行の
    中では元の会話に戻らず、モデルフォールバックの再試行でも同じ資料を使う。
 5. **資料**: `~/.gemini/antigravity-cli/handoff/<元の会話 ID>-<YYYYMMDD_HHMMSS>.md` に書く。
+   名前が既にあるときは `<元の会話 ID>-<YYYYMMDD_HHMMSS>-2.md`、`-3.md` … と番号を足し（10 回まで、超えたらエラー）、`O_CREATE|O_EXCL` で作る。
    ディレクトリは `0700`、ファイルは `0600`。置き場所は `~/.gemini` 配下で sandbox にも
    bind されるため隔離環境からも読める。中身は元の会話 ID と記録パス、これまでの依頼文
    （`<USER_REQUEST>` の中身だけ、古い順）、最後の空でない `PLANNER_RESPONSE` の全文

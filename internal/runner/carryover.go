@@ -245,23 +245,36 @@ func writeCarryoverHandoff(dir, prevID string, now time.Time, content string) (s
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(dir, prevID+"-"+now.Format("20060102_150405")+".md")
-	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return "", err
+	base := prevID + "-" + now.Format("20060102_150405")
+	var lastErr error
+	for attempt := 1; attempt <= 10; attempt++ {
+		name := base + ".md"
+		if attempt > 1 {
+			name = fmt.Sprintf("%s-%d.md", base, attempt)
+		}
+		dst := filepath.Join(dir, name)
+		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				lastErr = err
+				continue
+			}
+			return "", err
+		}
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+		if _, err := io.WriteString(f, content); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			return "", err
+		}
+		return dst, nil
 	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if _, err := io.WriteString(f, content); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	return dst, nil
+	return "", fmt.Errorf("handoff file name collision after 10 attempts: %w", lastErr)
 }
 
 func carryoverPrompt(handoffPath, request string) string {

@@ -562,6 +562,7 @@ func attemptWithCarryover(ctx context.Context, cfg config.Config, model string, 
 	effectivePrompt := cfg.Prompt
 	if carry.switched {
 		argCfg.ConvID = ""
+		argCfg.Continue = false
 		effectivePrompt = carry.prompt
 	}
 	args := buildArgs(argCfg, model, logFile)

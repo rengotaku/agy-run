@@ -111,6 +111,7 @@ agy-run --wait-quota -m "@impl" "quota 復帰を待って続行"
 
 `~/.gemini/antigravity-cli/handoff/<元の会話 ID>-<YYYYMMDD_HHMMSS>.md` に書きます
 （ディレクトリは `0700`、ファイルは `0600`。`~/.gemini` は sandbox にも bind されるため隔離環境からも読める）。
+名前が既にあるときは `<元の会話 ID>-<YYYYMMDD_HHMMSS>-2.md`、`-3.md` … と番号を足し（10 回まで、超えたらエラー）、`O_CREATE|O_EXCL` で作ります。
 中身は次の順です。
 
 1. 元の会話 ID と `transcript_full.jsonl` のパス
