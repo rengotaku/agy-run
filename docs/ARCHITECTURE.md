@@ -16,7 +16,7 @@
 | `internal/printtimeout` | agy が `--print-timeout` で時間切れ終了したことをログから検出。 |
 | `internal/ratelimit` | agy ログ内のレート制限/過負荷シグネチャのカウントおよび `Resets in ...` からの再試行待ち時間のパース。 |
 | `internal/runcmd` | agy ログから `CORTEX_STEP_TYPE_RUN_COMMAND` (build/test) ステップの失敗メッセージを検出。 |
-| `internal/runner` | 全体の実行制御。起動元プロセスグループからの切り離し、スロット取得、クールダウン処理、bwrap / netlog の準備、agy プロセスの起動と watchdog 監視、エラー判定と分類、フォールバック/クォータ待機ループ、結果の emit と index 追記の統括。 |
+| `internal/runner` | 全体の実行制御。起動元プロセスグループからの切り離し、スロット取得、クールダウン処理、`-C` 会話の引き継ぎ判定と資料作成（`carryover.go`）、bwrap / netlog の準備、agy プロセスの起動と watchdog 監視、エラー判定と分類、フォールバック/クォータ待機ループ、結果の emit と index 追記の統括。 |
 | `internal/sandbox` | `bwrap` (Bubblewrap) によるファイルシステム・ネットワーク隔離引数の構築（`--share-net` は `AGY_RUN_SANDBOX_NET=host` のときだけ、`~/.gemini/config` と `~/.config/mise/config.toml` の読み取り専用 bind、実行ファイルの固定パス ro-bind、中継 unix ソケットの bind を含む）、`GH_TOKEN` のパイプ経由注入、`xdg-dbus-proxy` 中継の起動、および HTTP(S) 通信を全記録するローカルフォワードプロキシ (`Proxy`) の提供。`Proxy` は unix ソケットで待ち受け、`TargetPolicy` で名前解決を 1 回だけ行って判定した IP へ接続し、ローカル・私設・自身のサブネット宛てを HTTP 403（本文に相手と許可例、ログは `blocked_local` 始まり）で断る。socket の置き場所（`XDG_RUNTIME_DIR` 優先・107 バイト上限）・`0700`・`lock` の flock・古いディレクトリの片付けは D-Bus 中継と `proxydir.go` で共通化。D-Bus 中継は `--fd` による自動終了を持つ。 |
 | `internal/slot` | スロットごとの flock ファイル (`.agy-run.slot.N`) による有界並列実行セマフォの制御とロック取得待ち処理。 |
 | `internal/watchdog` | アイドルタイムアウト (`AGY_RUN_IDLE_LIMIT`) と絶対上限タイムアウト (`AGY_RUN_ABS_LIMIT`) による 2 段階のプロセスキルフラグの監視および `Probe` による早期キル判定。 |
@@ -57,6 +57,8 @@
 | --- | --- | --- | --- |
 | `body` | string | 必須 | agy が出力した回答本文。 |
 | `conversation_id` | string | 任意 (`omitempty`) | 会話継続用の UUID。次回実行時に `-C <id>` で指定可能。 |
+| `previous_conversation_id` | string | 任意 (`omitempty`) | 引き継ぎで新しい会話に切り替えたときの元の `-C` 会話 ID。切り替えないときは省略。 |
+| `handoff_file` | string | 任意 (`omitempty`) | 引き継ぎ資料の絶対パス。切り替えないときは省略。 |
 | `body_file` | string | 任意 (`omitempty`) | 本文が保存された決定論的コピー先のファイルパス (`<lastBodyDir>/<conv_id>.md`)。 |
 | `artifacts` | string 配列 | 任意 (`omitempty`) | 今回の実行で新規生成された画像ファイルなどの絶対パス配列。 |
 | `model` | string | 任意 (`omitempty`) | 実際に使用されたモデル（`-m` でフォールバック候補を指定した際に選択されたモデル）。 |
@@ -95,6 +97,7 @@
 | `claude_session_id` | string | 必須 | 呼び出し元の Claude セッション ID。 |
 | `child_session_id` | string | 必須 | 子セッション ID。 |
 | `conversation_id` | string / null | 必須 | agy の会話 ID。空なら `null`。 |
+| `previous_conversation_id` | string | 任意 (`omitempty`) | 引き継ぎで新しい会話に切り替えたときの元の `-C` 会話 ID。切り替えないときは省略。 |
 | `continued` | bool | 必須 | `-c` または `-C` による継続実行か。 |
 | `model` | string | 必須 | 実効モデル（`-m` 指定時は解決後の候補、未指定時は解決結果や `(unresolved)`）。 |
 | `print_timeout` | string | 任意 (`omitempty`) | agy に渡した `-t` の値（単位をそろえたあとの文字列。例 `8m`、`240s`）。空なら省略。 |
@@ -175,7 +178,24 @@
 - 新規成果物検出 (`NewImageArtifacts`):
   `brain/<conv_id>/` 配下の画像を走査し、実行開始時刻以降に更新された画像パス一覧を取得する。
 
-## 7. 環境変数の一覧
+## 7. 会話の引き継ぎ（-C、`internal/runner/carryover.go`）
+
+`-C <ID>` で、最後のモデル呼び出しから `AGY_RUN_CARRYOVER_IDLE_SEC`（既定 300）秒以上空き、
+文脈（`input_tokens + cache_read_tokens + output_tokens`）が `AGY_RUN_CARRYOVER_MIN_TOKENS`（既定 100000）を
+超えるときは、`--conversation` を付けず新しい会話で始める。
+
+- 読むのは `brain/<ID>/.system_generated/logs/transcript_full.jsonl`。最後のモデル呼び出し行が
+  ファイルの最後の行ならファイルの更新時刻、そうでなければその行の `created_at` を時刻に使う。
+- 判定はスロット取得後、agy 起動直前に毎回行う。一度切り替えたら実行中は元の会話に戻らず、
+  モデルフォールバックの再試行でも同じ資料を使う。
+- 資料は `~/.gemini/antigravity-cli/handoff/<元のID>-<YYYYMMDD_HHMMSS>.md`（dir 0700、file 0600）に
+  元の ID と記録パス、依頼文（`<USER_REQUEST>` の中身、古い順）、最後の回答、`read_file` の `Path`（重複なし）を書く。
+  プロンプトには前置きと今回の依頼だけを入れ、資料本文は入れない。書けなければ exit 2 (`handoff_write_error`)。
+- `--keep-conversation` と `AGY_RUN_CARRYOVER_MIN_TOKENS=0` は機能を止める。`-c` は対象外。
+- 記録が無い・読めない・`input_tokens` 行が無いときは会話を続け、`warnings` に 1 件出す。
+- 決定は ADR `docs/adr/0006-carryover-conversation.md` に残す。
+
+## 8. 環境変数の一覧
 
 `internal/config` パッケージおよび関連パッケージで参照される環境変数一覧。
 
@@ -187,6 +207,8 @@
 | `AGY_RUN_POLL` | 20 | watchdog のポーリング間隔秒数。1未満は1へ補正。 |
 | `AGY_RUN_MAX_QUOTA_WAIT` | 14400 | `--wait-quota` 指定時の待機上限秒数 (4時間)。 |
 | `AGY_RUN_TOOL_REPEAT_LIMIT` | 10 | 成果物ツールの同一連続呼び出しによる空転検出の閾値回数。 |
+| `AGY_RUN_CARRYOVER_IDLE_SEC` | 300 | `-C` で新会話に引き継ぐ空き時間の閾値秒数。 |
+| `AGY_RUN_CARRYOVER_MIN_TOKENS` | 100000 | `-C` で新会話に引き継ぐ文脈トークン数の閾値。0 で機能を止める。 |
 | `AGY_RUN_SANDBOX` | 1 (ON) | サンドボックスの有効化/無効化。`0` または `false` で無効化。CLIフラグ (`--sandbox`/`--no-sandbox`) が優先。 |
 | `AGY_RUN_SANDBOX_NET` | (空) | `host` のときだけ `--share-net` でホストとネットワークを共有し `warnings` に 1 件出す。空は隔離。それ以外は起動せず exit 2 `invalid_sandbox_net`。 |
 | `AGY_RUN_SANDBOX_ALLOW_LOCAL` | (空) | 隔離環境から届くよう許可するコンマ区切りの `ポート` / `ホスト:ポート` / `[IPv6]:ポート`。前後の空白と空要素は無視、読めない値は起動せず exit 2 `invalid_allow_local`（`detail` に該当値）。 |
@@ -197,7 +219,7 @@
 | `AGY_RUN_INDEX_MAX_BYTES` | 10485760 (10MB) | `index.jsonl` のローテーション閾値バイト数。0 でローテーション無効。 |
 | `GH_TOKEN` / `GITHUB_TOKEN` | (空) | ホストの GitHub 認証トークン。サンドボックス内へパイプ経由で安全に再注入される。 |
 
-## 8. テストの構成
+## 9. テストの構成
 
 テストファイルと fixture の配置場所、および防衛対象。
 
@@ -224,6 +246,7 @@
 | `internal/ratelimit/ratelimit_test.go` | レート制限キーワードの正規表現マッチ、および `Resets in` の待機時間パース処理を保障。 |
 | `internal/runcmd/runcmd_test.go` | agy の `RUN_COMMAND` 失敗キーワード検出によるテスト誤判定の防止機能を保障。 |
 | `internal/runner/runner_test.go` | 実行全体の統合制御、モデル検証、クールダウン、スロット取得、watchdog 連携、exit code 変換を保障。 |
+| `internal/runner/carryover_test.go` | `-C` の引き継ぎ判定（空き時間・文脈・mtime/created_at の使い分け・キャッシュ加算・`--keep-conversation`・記録異常時の継続警告・資料の中身と権限・書込失敗の exit 2・フォールバックでの再利用・index 記録・sandbox からの可読性）を保障。 |
 | `internal/runner/sandbox_test.go` | bwrap 非存在時の警告降格動作およびオプション解決を保障。 |
 | `internal/runner/detach_linux_test.go` | 起動元（Claudeなど）からのプロセスグループ分離 (`detachFromLauncher`) を検証し、親の kill による巻き込み中断を防止。 |
 | `internal/runner/ghtoken_pipe_integration_test.go` | `GH_TOKEN` を cmdline 引数に公開せず fd パイプ経由で安全注入する機構を保障。 |

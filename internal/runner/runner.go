@@ -368,10 +368,11 @@ func execute(ctx context.Context, cfg config.Config, opt Options, e *emit.Emitte
 	preflight := workspace.Preflight(effectiveWorkDir(cfg), paths.Settings)
 
 	waited := false
+	carry := &carryoverState{}
 	for i := 0; ; {
 		model := models[i]
 		attemptStart := timeNow()
-		r, rc, logFile := attempt(ctx, cfg, model, opt, e, paths)
+		r, rc, logFile := attemptWithCarryover(ctx, cfg, model, opt, e, paths, carry)
 		if len(droppedModels) > 0 {
 			r.DroppedModels = droppedModels
 		}
@@ -389,18 +390,24 @@ func execute(ctx context.Context, cfg config.Config, opt Options, e *emit.Emitte
 				ClaudeSessionID: opt.Getenv("CLAUDE_CODE_SESSION_ID"),
 				ChildSessionID:  opt.Getenv("CLAUDE_CODE_CHILD_SESSION"),
 				ConversationID:  index.ConvPtr(r.ConversationID),
-				Continued:       cfg.Continued(),
-				Model:           attemptModel,
-				PrintTimeout:    cfg.PrintTimeout,
-				RequestedModel:  cfg.Model,
-				Dangerous:       cfg.Dangerous,
-				CWD:             effectiveWorkDir(cfg),
-				Prompt:          cfg.Prompt,
-				Artifacts:       []string{},
-				Sandbox:         cfg.Sandbox,
-				NetLog:          r.NetLog,
-				ExitCode:        sigExit,
-				ErrorClass:      "cancelled_by_signal",
+				PreviousConversationID: func() string {
+					if carry.switched {
+						return carry.previousID
+					}
+					return ""
+				}(),
+				Continued:      cfg.Continued(),
+				Model:          attemptModel,
+				PrintTimeout:   cfg.PrintTimeout,
+				RequestedModel: cfg.Model,
+				Dangerous:      cfg.Dangerous,
+				CWD:            effectiveWorkDir(cfg),
+				Prompt:         cfg.Prompt,
+				Artifacts:      []string{},
+				Sandbox:        cfg.Sandbox,
+				NetLog:         r.NetLog,
+				ExitCode:       sigExit,
+				ErrorClass:     "cancelled_by_signal",
 			}
 			index.Append(paths.IndexFile, rec)
 		}
@@ -494,6 +501,10 @@ func execute(ctx context.Context, cfg config.Config, opt Options, e *emit.Emitte
 // the single stdout write so retries do not duplicate it. Stall/timeout log
 // tails still go to stderr here, since they are per-physical-run diagnostics.
 func attempt(ctx context.Context, cfg config.Config, model string, opt Options, e *emit.Emitter, paths Paths) (emit.Result, int, string) {
+	return attemptWithCarryover(ctx, cfg, model, opt, e, paths, nil)
+}
+
+func attemptWithCarryover(ctx context.Context, cfg config.Config, model string, opt Options, e *emit.Emitter, paths Paths, carry *carryoverState) (emit.Result, int, string) {
 	if err := os.MkdirAll(paths.LogDir, 0o755); err != nil {
 		return errResult("logdir_error", err), config.ExitUsage, ""
 	}
@@ -508,7 +519,52 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 	bodyPath := bodyCap.Name()
 	defer func() { _ = os.Remove(bodyPath) }()
 
-	args := buildArgs(cfg, model, logFile)
+	if carry == nil {
+		carry = &carryoverState{}
+	}
+	carryoverWarn := ""
+	if !carry.switched && cfg.ConvID != "" && !cfg.KeepConversation && cfg.CarryoverMinTokens > 0 {
+		dec := evaluateCarryover(cfg, paths, timeNow())
+		if dec.WriteErr != nil {
+			_ = bodyCap.Close()
+			return emit.Result{
+				ExitCode: config.ExitUsage,
+				Error: &emit.Error{
+					Reason: "handoff_write_error",
+					Detail: dec.WriteErr.Error(),
+				},
+			}, config.ExitUsage, logFile
+		}
+		if dec.Switch {
+			carry.switched = true
+			carry.previousID = dec.PreviousID
+			carry.handoffFile = dec.HandoffFile
+			carry.prompt = dec.Prompt
+			carry.warning = dec.Warning
+		} else if dec.SkipWarning != "" {
+			carryoverWarn = dec.SkipWarning
+		}
+	}
+	if carry.switched && carry.warning != "" {
+		carryoverWarn = carry.warning
+	}
+	applyCarryover := func(r *emit.Result) {
+		if carry.switched {
+			r.PreviousConversationID = carry.previousID
+			r.HandoffFile = carry.handoffFile
+		}
+		if carryoverWarn != "" {
+			r.Warnings = append(r.Warnings, carryoverWarn)
+		}
+	}
+
+	argCfg := cfg
+	effectivePrompt := cfg.Prompt
+	if carry.switched {
+		argCfg.ConvID = ""
+		effectivePrompt = carry.prompt
+	}
+	args := buildArgs(argCfg, model, logFile)
 	tsStart := start.Format(time.RFC3339)
 
 	devnull, _ := os.Open(os.DevNull)
@@ -521,7 +577,7 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	agyArgv := append(args, "-p", cfg.Prompt)
+	agyArgv := append(args, "-p", effectivePrompt)
 	binPath := paths.AgyBin
 	spawnArgv := agyArgv
 
@@ -552,7 +608,9 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		logW, ferr := sandbox.OpenLogFile(netLogPath)
 		if ferr != nil {
 			_ = bodyCap.Close()
-			return errResult("sandbox_netlog_open_failed", ferr), config.ExitUsage, logFile
+			rr := errResult("sandbox_netlog_open_failed", ferr)
+			applyCarryover(&rr)
+			return rr, config.ExitUsage, logFile
 		}
 		defer func() { _ = logW.Close() }()
 
@@ -564,14 +622,18 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		proxySocket, perr := proxy.StartUnix()
 		if perr != nil {
 			_ = bodyCap.Close()
-			return errResult("sandbox_proxy_start_failed", perr), config.ExitUsage, logFile
+			rr := errResult("sandbox_proxy_start_failed", perr)
+			applyCarryover(&rr)
+			return rr, config.ExitUsage, logFile
 		}
 		defer func() { _ = proxy.Stop() }()
 
 		selfExe, exErr := os.Executable()
 		if exErr != nil {
 			_ = bodyCap.Close()
-			return errResult("self_exe_error", exErr), config.ExitUsage, logFile
+			rr := errResult("self_exe_error", exErr)
+			applyCarryover(&rr)
+			return rr, config.ExitUsage, logFile
 		}
 		if real, rerr := filepath.EvalSymlinks(selfExe); rerr == nil {
 			selfExe = real
@@ -583,7 +645,9 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		bwrapBin, lerr := exec.LookPath("bwrap")
 		if lerr != nil {
 			_ = bodyCap.Close()
-			return errResult("bwrap_not_found", lerr), config.ExitUsage, logFile
+			rr := errResult("bwrap_not_found", lerr)
+			applyCarryover(&rr)
+			return rr, config.ExitUsage, logFile
 		}
 
 		sbOpt, ghToken := sandboxOptions(opt, effectiveWorkDir(cfg), "")
@@ -611,14 +675,16 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 				dbusProxy, derr := sandbox.StartDBusProxy(sbOpt.DBusAddress)
 				if derr != nil {
 					_ = bodyCap.Close()
-					return emit.Result{
+					rr := emit.Result{
 						ExitCode: config.ExitUsage,
 						Error: &emit.Error{
 							Reason: "dbus_proxy_unavailable",
 							Detail: derr.Error(),
 							Hint:   "xdg-dbus-proxy を導入するか、隔離を弱めることを理解した上で AGY_RUN_SANDBOX_DBUS=full を明示してください。",
 						},
-					}, config.ExitUsage, logFile
+					}
+					applyCarryover(&rr)
+					return rr, config.ExitUsage, logFile
 				}
 				defer dbusProxy.Stop()
 				sbOpt.DBusProxySocket = dbusProxy.Socket()
@@ -635,7 +701,9 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 			pr, pw, perr := os.Pipe()
 			if perr != nil {
 				_ = bodyCap.Close()
-				return errResult("gh_token_pipe_failed", perr), config.ExitUsage, logFile
+				rr := errResult("gh_token_pipe_failed", perr)
+				applyCarryover(&rr)
+				return rr, config.ExitUsage, logFile
 			}
 			defer func() { _ = pr.Close() }()
 			go func(w *os.File, token string) {
@@ -709,24 +777,31 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 					Detail: signalName(sig),
 				},
 			}
+			applyCarryover(&r)
 			rec := index.Record{
 				TSStart:         tsStart,
 				TSEnd:           timeNow().Format(time.RFC3339),
 				DurationMS:      timeNow().Sub(start).Milliseconds(),
 				ClaudeSessionID: opt.Getenv("CLAUDE_CODE_SESSION_ID"),
 				ChildSessionID:  opt.Getenv("CLAUDE_CODE_CHILD_SESSION"),
-				Continued:       cfg.Continued(),
-				Model:           model,
-				PrintTimeout:    cfg.PrintTimeout,
-				RequestedModel:  cfg.Model,
-				Dangerous:       cfg.Dangerous,
-				CWD:             effectiveWorkDir(cfg),
-				Prompt:          cfg.Prompt,
-				Artifacts:       []string{},
-				Sandbox:         cfg.Sandbox,
-				NetLog:          netLogPath,
-				ExitCode:        sigExit,
-				ErrorClass:      r.Error.Reason,
+				PreviousConversationID: func() string {
+					if carry.switched {
+						return carry.previousID
+					}
+					return ""
+				}(),
+				Continued:      cfg.Continued(),
+				Model:          model,
+				PrintTimeout:   cfg.PrintTimeout,
+				RequestedModel: cfg.Model,
+				Dangerous:      cfg.Dangerous,
+				CWD:            effectiveWorkDir(cfg),
+				Prompt:         cfg.Prompt,
+				Artifacts:      []string{},
+				Sandbox:        cfg.Sandbox,
+				NetLog:         netLogPath,
+				ExitCode:       sigExit,
+				ErrorClass:     r.Error.Reason,
 			}
 			index.Append(paths.IndexFile, rec)
 			return r, sigExit, logFile
@@ -735,7 +810,9 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 
 	if serr := cmd.Start(); serr != nil {
 		_ = bodyCap.Close()
-		return errResult("spawn_failed", serr), 127, logFile
+		rr := errResult("spawn_failed", serr)
+		applyCarryover(&rr)
+		return rr, 127, logFile
 	}
 
 	// Watchdog: idle + absolute limits. It kills the process group on a limit.
@@ -780,20 +857,27 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		ClaudeSessionID: opt.Getenv("CLAUDE_CODE_SESSION_ID"),
 		ChildSessionID:  opt.Getenv("CLAUDE_CODE_CHILD_SESSION"),
 		ConversationID:  index.ConvPtr(convID),
-		Continued:       cfg.Continued(),
-		Model:           effectiveModel,
-		PrintTimeout:    cfg.PrintTimeout,
-		RequestedModel:  cfg.Model,
-		Dangerous:       cfg.Dangerous,
-		CWD:             effectiveWorkDir(cfg),
-		Prompt:          cfg.Prompt,
-		Artifacts:       []string{},
-		Sandbox:         cfg.Sandbox,
-		NetLog:          netLogPath,
+		PreviousConversationID: func() string {
+			if carry.switched {
+				return carry.previousID
+			}
+			return ""
+		}(),
+		Continued:      cfg.Continued(),
+		Model:          effectiveModel,
+		PrintTimeout:   cfg.PrintTimeout,
+		RequestedModel: cfg.Model,
+		Dangerous:      cfg.Dangerous,
+		CWD:            effectiveWorkDir(cfg),
+		Prompt:         cfg.Prompt,
+		Artifacts:      []string{},
+		Sandbox:        cfg.Sandbox,
+		NetLog:         netLogPath,
 	}
 
 	// Assemble the single result object shared by every exit path.
 	r := emit.Result{Body: body}
+	applyCarryover(&r)
 	if len(sandboxWarnings) > 0 {
 		r.Warnings = append(r.Warnings, sandboxWarnings...)
 	}

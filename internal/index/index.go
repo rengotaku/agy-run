@@ -33,8 +33,11 @@ type Record struct {
 	ClaudeSessionID string  `json:"claude_session_id"`
 	ChildSessionID  string  `json:"child_session_id"`
 	ConversationID  *string `json:"conversation_id"`
-	Continued       bool    `json:"continued"`
-	Model           string  `json:"model"`
+	// PreviousConversationID is the original -C conversation when carryover
+	// switched to a new conversation; omitted otherwise.
+	PreviousConversationID string `json:"previous_conversation_id,omitempty"`
+	Continued              bool   `json:"continued"`
+	Model                  string `json:"model"`
 	// PrintTimeout is the -t value passed to agy after unit normalization
 	// (e.g. "8m", "240s"). Omitted when empty.
 	PrintTimeout string `json:"print_timeout,omitempty"`
