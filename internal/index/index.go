@@ -26,19 +26,28 @@ const envIndexMaxBytes = "AGY_RUN_INDEX_MAX_BYTES"
 // Record is one index.jsonl line. Field names/shape match the bash jq record
 // (schema:1). ConversationID is emitted as null when empty.
 type Record struct {
-	Schema          int      `json:"schema"`
-	TSStart         string   `json:"ts_start"`
-	TSEnd           string   `json:"ts_end"`
-	DurationMS      int64    `json:"duration_ms"`
-	ClaudeSessionID string   `json:"claude_session_id"`
-	ChildSessionID  string   `json:"child_session_id"`
-	ConversationID  *string  `json:"conversation_id"`
-	Continued       bool     `json:"continued"`
-	Model           string   `json:"model"`
-	CWD             string   `json:"cwd"`
-	Prompt          string   `json:"prompt"`
-	ExitCode        int      `json:"exit_code"`
-	Artifacts       []string `json:"artifacts"`
+	Schema          int     `json:"schema"`
+	TSStart         string  `json:"ts_start"`
+	TSEnd           string  `json:"ts_end"`
+	DurationMS      int64   `json:"duration_ms"`
+	ClaudeSessionID string  `json:"claude_session_id"`
+	ChildSessionID  string  `json:"child_session_id"`
+	ConversationID  *string `json:"conversation_id"`
+	Continued       bool    `json:"continued"`
+	Model           string  `json:"model"`
+	// PrintTimeout is the -t value passed to agy after unit normalization
+	// (e.g. "8m", "240s"). Omitted when empty.
+	PrintTimeout string `json:"print_timeout,omitempty"`
+	// RequestedModel is the raw -m string as given (e.g. "@neon", "a,b"),
+	// before alias/fallback resolution. Omitted when empty.
+	RequestedModel string `json:"requested_model,omitempty"`
+	// Dangerous records whether -d was given. Emitted unconditionally (no
+	// omitempty) so false explicitly marks a run without -d.
+	Dangerous bool     `json:"dangerous"`
+	CWD       string   `json:"cwd"`
+	Prompt    string   `json:"prompt"`
+	ExitCode  int      `json:"exit_code"`
+	Artifacts []string `json:"artifacts"`
 	// Sandbox records whether this run executed under bwrap (--sandbox /
 	// AGY_RUN_SANDBOX=1). Emitted unconditionally (no omitempty) so a false
 	// value explicitly marks an un-sandboxed run rather than being
