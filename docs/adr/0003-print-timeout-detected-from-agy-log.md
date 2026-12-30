@@ -36,7 +36,7 @@ ADR 0001 の区分に従い、ADR 0002 の `auth_required` と同様に、**agy 
   - `error.reason: "print_timeout"`
   - `error.detail`: 該当の一致行
   - `error.print_timeout`: 設定値（`cfg.PrintTimeout`）
-  - `error.hint`: 「`agy が --print-timeout で止まりました。本文は途中までです。-C <conversation_id> で続きを依頼するか、-t を延ばしてください`」
+  - `error.hint`: 「`agy が --print-timeout で止まりました。本文は途中までです。-C <conversation_id> で続きを 1 回だけ依頼してください。長い -t でも切れた場合や、続きがまた切れた場合は、対象を絞って新しく依頼してください`」
   - `index.jsonl` の `error_class` に `"print_timeout"` を記録。
 - **本文と会話 ID の保持**: 本文（`body`）と `conversation_id` は破棄せずそのまま返す。途中までの成果を捨てず、呼び出し側が `-C <conversation_id>` で続きを依頼できるようにするため。
 - **分類の優先順位**: watchdog の強制終了、シグナル受信、`auth_required`、`rate_limited` の後、`artifact_missing` と `empty_output` の前に置く。`r.Error == nil` の場合のみ設定する。

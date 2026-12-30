@@ -774,10 +774,6 @@ func TestC12_ModelFlagSkipsModelListLookup(t *testing.T) {
 	}
 }
 
-
-
-
-
 // A7: 本文ゼロ + ログに rate limit キーワード + 成果物ツール呼び出しあり ->
 // runner のエラー分類で rate_limited (exit 42) が優先され、artifact_missing に上書きされない
 func TestA7_RunRateLimitedTakesPrecedenceOverArtifactMissing(t *testing.T) {
@@ -2565,11 +2561,209 @@ func TestExtra_R_CustomPrintTimeoutConfigPreserved(t *testing.T) {
 	}
 }
 
+// readAllIndexJSONLines reads the written index.jsonl lines as raw JSON objects
+// so tests can assert key presence/absence (not just struct field values).
+func readAllIndexJSONLines(t *testing.T, home string) []map[string]any {
+	t.Helper()
+	idxPath := filepath.Join(home, "data", "agy-run", "index.jsonl")
+	data, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatalf("read index file %s: %v", idxPath, err)
+	}
+	var recs []map[string]any
+	for _, ln := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("unmarshal index record %q: %v", ln, err)
+		}
+		recs = append(recs, rec)
+	}
+	return recs
+}
 
+// TestIndexRecordsRequestFields: -d -t 8m -m @<chain> で成功したとき、
+// index.jsonl の print_timeout / requested_model / model / dangerous が期待どおり。
+func TestIndexRecordsRequestFields(t *testing.T) {
+	home := newHome(t)
+	t.Setenv("STUB_BODY", "ok")
+	setupModelsFile(t, `{"chains":{"testchain":["gemini-3.5-flash-high","gemini-3.1-pro-high"]}}`)
 
+	rc, out, errb := run(t, home, []string{"-d", "-t", "8m", "-m", "@testchain", "hi"})
+	if rc != config.ExitOK {
+		t.Fatalf("rc = %d, want 0 (stdout: %s, stderr: %s)", rc, out, errb)
+	}
 
+	recs := readAllIndexJSONLines(t, home)
+	if len(recs) != 1 {
+		t.Fatalf("index records = %d, want 1; got %v", len(recs), recs)
+	}
+	rec := recs[0]
+	if rec["print_timeout"] != "8m" {
+		t.Errorf("print_timeout = %v, want 8m", rec["print_timeout"])
+	}
+	if rec["requested_model"] != "@testchain" {
+		t.Errorf("requested_model = %v, want @testchain", rec["requested_model"])
+	}
+	if rec["model"] != "gemini-3.5-flash-high" {
+		t.Errorf("model = %v, want gemini-3.5-flash-high", rec["model"])
+	}
+	if v, ok := rec["dangerous"]; !ok || v != true {
+		t.Errorf("dangerous = %v (present=%v), want true present", v, ok)
+	}
+}
 
+// TestIndexRequestFieldsDefaults: -t / -m / -d なしの成功時は
+// print_timeout が既定値 240s、requested_model がキー無し、dangerous が false で存在。
+func TestIndexRequestFieldsDefaults(t *testing.T) {
+	home := newHome(t)
+	t.Setenv("STUB_BODY", "ok")
 
+	rc, out, errb := run(t, home, []string{"hi"})
+	if rc != config.ExitOK {
+		t.Fatalf("rc = %d, want 0 (stdout: %s, stderr: %s)", rc, out, errb)
+	}
 
+	recs := readAllIndexJSONLines(t, home)
+	if len(recs) != 1 {
+		t.Fatalf("index records = %d, want 1; got %v", len(recs), recs)
+	}
+	rec := recs[0]
+	if rec["print_timeout"] != "240s" {
+		t.Errorf("print_timeout = %v, want 240s", rec["print_timeout"])
+	}
+	if v, ok := rec["requested_model"]; ok {
+		t.Errorf("requested_model should be absent, got %v", v)
+	}
+	if v, ok := rec["dangerous"]; !ok || v != false {
+		t.Errorf("dangerous = %v (present=%v), want false present", v, ok)
+	}
+}
 
+// TestIndexRequestFieldsOnFallback: 2 候補のうち 1 つ目が枠切れ、2 つ目が成功したとき、
+// 2 件の記録の requested_model は渡した文字列そのまま、model はそれぞれ別の候補。
+func TestIndexRequestFieldsOnFallback(t *testing.T) {
+	home := newHome(t)
+	t.Setenv("STUB_BODY", "ok")
+	t.Setenv("STUB_RL_MODEL", "gemini-3.5-flash-high")
+	const rawModel = "gemini-3.5-flash-high,gemini-3.1-pro-high"
 
+	rc, out, errb := run(t, home, []string{"-m", rawModel, "do it"})
+	if rc != config.ExitOK {
+		t.Fatalf("rc = %d, want 0 (stdout: %s, stderr: %s)", rc, out, errb)
+	}
+
+	recs := readAllIndexJSONLines(t, home)
+	if len(recs) != 2 {
+		t.Fatalf("index records = %d, want 2; got %v", len(recs), recs)
+	}
+	for i, rec := range recs {
+		if rec["requested_model"] != rawModel {
+			t.Errorf("record[%d] requested_model = %v, want %q", i, rec["requested_model"], rawModel)
+		}
+	}
+	if recs[0]["model"] != "gemini-3.5-flash-high" {
+		t.Errorf("record[0] model = %v, want gemini-3.5-flash-high", recs[0]["model"])
+	}
+	if recs[1]["model"] != "gemini-3.1-pro-high" {
+		t.Errorf("record[1] model = %v, want gemini-3.1-pro-high", recs[1]["model"])
+	}
+}
+
+// TestIndexRequestFieldsOnInterrupt: 中断時の 2 か所（起動前の中断、fallback 前チェックの中断）を
+// それぞれ通し、どちらの記録にも print_timeout / requested_model / dangerous が入る。
+func TestIndexRequestFieldsOnInterrupt(t *testing.T) {
+	const (
+		timeoutVal = "8m"
+		rawModel   = "gemini-3.5-flash-high,gemini-3.1-pro-high"
+	)
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, home string) (config.Config, <-chan os.Signal)
+	}{
+		{
+			name: "before_start",
+			setup: func(t *testing.T, home string) (config.Config, <-chan os.Signal) {
+				sigCh := make(chan os.Signal, 1)
+				sigCh <- syscall.SIGTERM
+				cfg, _, err := config.Parse([]string{"--no-sandbox", "-d", "-t", timeoutVal, "-m", rawModel, "do task"}, os.Getenv)
+				if err != nil {
+					t.Fatalf("parse: %v", err)
+				}
+				return cfg, sigCh
+			},
+		},
+		{
+			name: "fallback_pre_check",
+			setup: func(t *testing.T, home string) (config.Config, <-chan os.Signal) {
+				countFile := filepath.Join(t.TempDir(), "stub.count")
+				t.Setenv("STUB_RL_MODEL", "gemini-3.5-flash-high")
+				t.Setenv("STUB_COUNT_FILE", countFile)
+
+				sigCh := make(chan os.Signal, 1)
+				cfg, _, err := config.Parse([]string{"--no-sandbox", "-d", "-t", timeoutVal, "-m", rawModel, "do task"}, os.Getenv)
+				if err != nil {
+					t.Fatalf("parse: %v", err)
+				}
+
+				afterWait = func(ctx context.Context) {
+					sigCh <- syscall.SIGTERM
+					deadline := time.Now().Add(2 * time.Second)
+					for time.Now().Before(deadline) {
+						if signalFromContext(ctx) != nil {
+							return
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+					t.Error("signal was not recorded in context within 2s")
+				}
+				t.Cleanup(func() { afterWait = nil })
+				return cfg, sigCh
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := newHome(t)
+			cfg, sigCh := tc.setup(t, home)
+
+			var out, errb bytes.Buffer
+			opt := Options{
+				Stdout:  &out,
+				Stderr:  &errb,
+				Home:    home,
+				Getenv:  os.Getenv,
+				Signals: sigCh,
+			}
+
+			rc := Run(cfg, opt)
+			if rc != 143 {
+				t.Errorf("rc = %d, want 143", rc)
+			}
+
+			recs := readAllIndexJSONLines(t, home)
+			if len(recs) == 0 {
+				t.Fatalf("index records = 0, want at least 1")
+			}
+			// 中断時の記録そのものが書かれたことを確かめる（1 回目の試行の記録だけで通さない）
+			if last := recs[len(recs)-1]; last["error_class"] != "cancelled_by_signal" {
+				t.Errorf("last record error_class = %v, want cancelled_by_signal", last["error_class"])
+			}
+			for i, rec := range recs {
+				if rec["print_timeout"] != timeoutVal {
+					t.Errorf("record[%d] print_timeout = %v, want %q", i, rec["print_timeout"], timeoutVal)
+				}
+				if rec["requested_model"] != rawModel {
+					t.Errorf("record[%d] requested_model = %v, want %q", i, rec["requested_model"], rawModel)
+				}
+				if v, ok := rec["dangerous"]; !ok || v != true {
+					t.Errorf("record[%d] dangerous = %v (present=%v), want true present", i, v, ok)
+				}
+			}
+		})
+	}
+}

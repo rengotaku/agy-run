@@ -22,7 +22,7 @@
 - **成果物欠落検知**: 成果物生成ツール（`generate_image`）を実行したのに artifacts が 0 件の場合は `artifact_missing` として失敗扱い（`exit 43`）
 - **認証要求の即時検知**: 非対話 print mode 中に interactive OAuth 要求が出た場合（D-Bus 不達等）、タイムアウトまで待たずに即 kill → `exit 45` (`auth_required`)
 - **print timeout 検知**: agy が `--print-timeout` で時間切れになった場合をログから検出し、`exit 46` (`print_timeout`) を返す。途中までの本文と `conversation_id` は保持され、`-C` で続きを依頼可能
-- **実効モデルの記録**: `index.jsonl` の `model` には「`-m` 指定時はその値 / 解決できれば kebab-case ID / 対応表に無ければ表示名のまま / どれも取れなければ `(unresolved)`」を記録
+- **index.jsonl の記録**: `model` には実際に使ったモデルを「`-m` 指定時は解決後の候補 1 つ（渡した文字列は `requested_model`） / 未指定で解決できれば kebab-case ID / 対応表に無ければ表示名のまま / どれも取れなければ `(unresolved)`」を記録。加えて `print_timeout`（agy に渡した `-t` の単位をそろえた値。例 `8m`、`240s`）、`requested_model`（`-m` に渡した文字列そのまま。例 `@neon`、`a,b`。空なら省略）、`dangerous`（`-d` の有無。`false` も記録）を記録
 
 - **出力契約**: stdout=結果 JSON、stderr=人向けメタのみ
 

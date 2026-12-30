@@ -84,6 +84,30 @@
 | `wait_sec` | int | 任意 (`omitempty`) | スロットロック取得の待ち時間設定値（秒）。 |
 | `max_concurrency` | int | 任意 (`omitempty`) | 最大並列スロット数。 |
 
+### index.jsonl レコード (`internal/index.Record`)
+
+| フィールド | 型 | 必須/任意 | 意味・内容 |
+| --- | --- | --- | --- |
+| `schema` | int | 必須 | レコード形式の番号（現在 `1`）。 |
+| `ts_start` | string | 必須 | 実行開始時刻 (RFC 3339)。 |
+| `ts_end` | string | 必須 | 実行終了時刻 (RFC 3339)。 |
+| `duration_ms` | int64 | 必須 | 実行時間 (ミリ秒)。 |
+| `claude_session_id` | string | 必須 | 呼び出し元の Claude セッション ID。 |
+| `child_session_id` | string | 必須 | 子セッション ID。 |
+| `conversation_id` | string / null | 必須 | agy の会話 ID。空なら `null`。 |
+| `continued` | bool | 必須 | `-c` または `-C` による継続実行か。 |
+| `model` | string | 必須 | 実効モデル（`-m` 指定時は解決後の候補、未指定時は解決結果や `(unresolved)`）。 |
+| `print_timeout` | string | 任意 (`omitempty`) | agy に渡した `-t` の値（単位をそろえたあとの文字列。例 `8m`、`240s`）。空なら省略。 |
+| `requested_model` | string | 任意 (`omitempty`) | `-m` に渡された文字列そのまま（例 `@neon`、`a,b`）。解決後の名前ではない。空なら省略。 |
+| `dangerous` | bool | 必須 | `-d` の有無。省略せず `false` も書く。 |
+| `cwd` | string | 必須 | 実行時の作業ディレクトリ。 |
+| `prompt` | string | 必須 | agy に渡したプロンプト。 |
+| `exit_code` | int | 必須 | 終了コード。 |
+| `artifacts` | string 配列 | 必須 | 新規生成された画像などの絶対パス配列（無ければ `[]`）。 |
+| `sandbox` | bool | 必須 | サンドボックス実行か。省略せず `false` も書く。 |
+| `net_log` | string | 任意 (`omitempty`) | サンドボックス実行時の通信ログ `net-access.jsonl` の絶対パス。 |
+| `error_class` | string | 任意 (`omitempty`) | 失敗時の `error.reason`。成功時は省略。 |
+
 ## 4. exit code の一覧と発生条件
 
 `internal/config` パッケージの定数および各判定ロジックに基づく終了コード。
@@ -116,7 +140,7 @@
 4. レート制限判定 (`rate_limited`)
    エラーが未設定の場合に判定する。ログ内に `429|overloaded|rate.?limit|resource_exhausted|quota` に一致する行が存在し、かつ本文が 0 バイトであれば `rc = ExitRateLimited` (42), `Reason: "rate_limited"` を設定する。本文が存在する場合は `exit_code` や `r.Error` を変更せず、`warnings` にヒット件数を記録する。
 5. タイムアウト判定 (`print_timeout`)
-   エラーが未設定の場合に判定する。ログ内に `poll\.go:\d+\] Print mode: print timeout after \S+ with turn in progress` に一致する行が存在すれば `rc = ExitPrintTimeout` (46), `Reason: "print_timeout"`, `Detail: 該当行`, `PrintTimeout: cfg.PrintTimeout`, `Hint: 「agy が --print-timeout で止まりました。本文は途中までです。-C <conversation_id> で続きを依頼するか、-t を延ばしてください」` を設定する。agy 自身の終了コードにかかわらず rc は 46 固定となり、本文や conversation_id は破棄せず保持する。モデル fallback や `--wait-quota` は動作しない。
+   エラーが未設定の場合に判定する。ログ内に `poll\.go:\d+\] Print mode: print timeout after \S+ with turn in progress` に一致する行が存在すれば `rc = ExitPrintTimeout` (46), `Reason: "print_timeout"`, `Detail: 該当行`, `PrintTimeout: cfg.PrintTimeout`, `Hint: 「agy が --print-timeout で止まりました。本文は途中までです。-C <conversation_id> で続きを 1 回だけ依頼してください。長い -t でも切れた場合や、続きがまた切れた場合は、対象を絞って新しく依頼してください」` を設定する。agy 自身の終了コードにかかわらず rc は 46 固定となり、本文や conversation_id は破棄せず保持する。モデル fallback や `--wait-quota` は動作しない。
 6. 成果物生成失敗判定 (`artifact_missing`)
    エラーが未設定の場合に判定する。`transcript.jsonl` を解析し、実行開始時刻以降の成果物生成ツール (`generate_image`) 呼び出し数が 1 以上で、かつ検出成果物数が 0 の場合に `rc = ExitArtifactMissing` (43), `Reason: "artifact_missing"` を設定する。
 7. 空出力判定 (`empty_output`)

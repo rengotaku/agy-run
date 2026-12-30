@@ -39,7 +39,7 @@ import (
 
 const (
 	authRequiredHint = "agy が非対話実行中に OAuth ログインを要求した。keyring (D-Bus) に届いていない可能性が高い。Claude Code の Bash sandbox 内で動いていないか確認する。sandbox.excludedCommands の `agy-run *` で外に出るのは、1 回の呼び出しの中のすべてのコマンドが excludedCommands に一致するときだけ。`cd X && agy-run ...` は cd が一致しないので外に出ない。環境変数を前に置く形、ファイルへのリダイレクト、プロンプトにバッククォートか `$(` を含む形もサンドボックス内に留まる。cd の代わりに `-W <dir>` を使って agy-run を単独で呼ぶか、Bash ツールに dangerouslyDisableSandbox を付ける。手元でログインし直すなら引数なしで agy を起動する。"
-	printTimeoutHint = "agy が --print-timeout で止まりました。本文は途中までです。-C <conversation_id> で続きを依頼するか、-t を延ばしてください"
+	printTimeoutHint = "agy が --print-timeout で止まりました。本文は途中までです。-C <conversation_id> で続きを 1 回だけ依頼してください。長い -t でも切れた場合や、続きがまた切れた場合は、対象を絞って新しく依頼してください"
 )
 
 // timeNow and sleepFor are overridable in tests; production uses the wall clock.
@@ -391,6 +391,9 @@ func execute(ctx context.Context, cfg config.Config, opt Options, e *emit.Emitte
 				ConversationID:  index.ConvPtr(r.ConversationID),
 				Continued:       cfg.Continued(),
 				Model:           attemptModel,
+				PrintTimeout:    cfg.PrintTimeout,
+				RequestedModel:  cfg.Model,
+				Dangerous:       cfg.Dangerous,
 				CWD:             effectiveWorkDir(cfg),
 				Prompt:          cfg.Prompt,
 				Artifacts:       []string{},
@@ -714,6 +717,9 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 				ChildSessionID:  opt.Getenv("CLAUDE_CODE_CHILD_SESSION"),
 				Continued:       cfg.Continued(),
 				Model:           model,
+				PrintTimeout:    cfg.PrintTimeout,
+				RequestedModel:  cfg.Model,
+				Dangerous:       cfg.Dangerous,
 				CWD:             effectiveWorkDir(cfg),
 				Prompt:          cfg.Prompt,
 				Artifacts:       []string{},
@@ -776,6 +782,9 @@ func attempt(ctx context.Context, cfg config.Config, model string, opt Options, 
 		ConversationID:  index.ConvPtr(convID),
 		Continued:       cfg.Continued(),
 		Model:           effectiveModel,
+		PrintTimeout:    cfg.PrintTimeout,
+		RequestedModel:  cfg.Model,
+		Dangerous:       cfg.Dangerous,
 		CWD:             effectiveWorkDir(cfg),
 		Prompt:          cfg.Prompt,
 		Artifacts:       []string{},
