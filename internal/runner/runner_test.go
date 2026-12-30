@@ -2749,6 +2749,10 @@ func TestIndexRequestFieldsOnInterrupt(t *testing.T) {
 			if len(recs) == 0 {
 				t.Fatalf("index records = 0, want at least 1")
 			}
+			// 中断時の記録そのものが書かれたことを確かめる（1 回目の試行の記録だけで通さない）
+			if last := recs[len(recs)-1]; last["error_class"] != "cancelled_by_signal" {
+				t.Errorf("last record error_class = %v, want cancelled_by_signal", last["error_class"])
+			}
 			for i, rec := range recs {
 				if rec["print_timeout"] != timeoutVal {
 					t.Errorf("record[%d] print_timeout = %v, want %q", i, rec["print_timeout"], timeoutVal)
